@@ -15,7 +15,7 @@ No cloud, no account, no size limit. Plus a full desktop for your phone, right o
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?logo=kotlin&logoColor=white)
 ![Electron](https://img.shields.io/badge/Electron-33-47848f?logo=electron&logoColor=white)
 
-<img src="docs/images/desktop-home.png" alt="OnSpot for Windows" width="860">
+<img src="docs/images/onspot-windows-2.4.png" alt="OnSpot for Windows" width="860">
 
 </div>
 
