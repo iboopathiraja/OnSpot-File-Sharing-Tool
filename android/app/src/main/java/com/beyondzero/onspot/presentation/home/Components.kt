@@ -2,6 +2,18 @@
 
 package com.beyondzero.onspot.presentation.home
 
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Article
+import androidx.compose.ui.draw.drawBehind
 import android.net.Uri
 import android.os.Build
 import androidx.compose.animation.core.LinearEasing
@@ -56,8 +68,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -73,6 +87,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate as drawRotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -217,14 +232,14 @@ fun Modifier.bounceClick(
 // ---- file kinds -------------------------------------------------------------------------
 
 private val KINDS = listOf(
-    Regex("\\.(png|jpe?g|gif|bmp|webp|heic|svg|tiff?)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFF9A8D4), Color(0xFFDB2777)),
-    Regex("\\.(mp4|mkv|mov|avi|webm|m4v|3gp)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFFDBA74), Color(0xFFEA580C)),
-    Regex("\\.(mp3|wav|flac|aac|ogg|m4a|opus)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFF6EE7B7), Color(0xFF059669)),
-    Regex("\\.pdf$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFFCA5A5), Color(0xFFDC2626)),
-    Regex("\\.(docx?|xlsx?|pptx?|txt|rtf|odt|csv|md)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFF93C5FD), Color(0xFF2563EB)),
-    Regex("\\.(zip|rar|7z|tar|gz|bz2|xz)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFFCD34D), Color(0xFFD97706)),
-    Regex("\\.(apk|exe|msi|appx|dmg)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFBEF264), Color(0xFF4D7C0F)),
-    Regex("\\.(js|ts|py|java|kt|c|cpp|h|cs|go|rs|html|css|json|xml|sh)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFC4B5FD), Color(0xFF6D28D9)),
+    Regex("\\.(png|jpe?g|gif|bmp|webp|heic|svg|tiff?)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFF3BCD0), Color(0xFFC2255C)),
+    Regex("\\.(mp4|mkv|mov|avi|webm|m4v|3gp)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFC9BCF7), Color(0xFF7048E8)),
+    Regex("\\.(mp3|wav|flac|aac|ogg|m4a|opus)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFB3E3EA), Color(0xFF0C8599)),
+    Regex("\\.pdf$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFF7C1C1), Color(0xFFE03131)),
+    Regex("\\.(docx?|xlsx?|pptx?|txt|rtf|odt|csv|md)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFBFD7F2), Color(0xFF1971C2)),
+    Regex("\\.(zip|rar|7z|tar|gz|bz2|xz)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFEBD3A8), Color(0xFFA0690A)),
+    Regex("\\.(apk|exe|msi|appx|dmg)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFCFE3B0), Color(0xFF5C940D)),
+    Regex("\\.(js|ts|py|java|kt|c|cpp|h|cs|go|rs|html|css|json|xml|sh)$", RegexOption.IGNORE_CASE) to listOf(Color(0xFFCED4DA), Color(0xFF495057)),
 )
 private val OTHER = listOf(Color(0xFFCBD5E1), Color(0xFF64748B))
 private val TEXT_COLORS = listOf(Color(0xFFC4B5FD), Color(0xFF7C3AED))
@@ -235,40 +250,94 @@ fun isVideoName(name: String) = KINDS[1].first.containsMatchIn(name)
 fun isVisualName(name: String) = isImageName(name) || isVideoName(name)
 fun extLabel(name: String) = name.substringAfterLast('.', "FILE").take(4).uppercase()
 
-@Composable
-fun FileBadge(name: String, isText: Boolean = false, size: Dp = 44.dp, icon: ImageVector? = null) {
-    val colors = when {
-        isText -> TEXT_COLORS
-        icon != null -> listOf(Color(0xFF93C5FD), Color(0xFF2563EB))
-        else -> kindColors(name)
-    }
-    Box(
-        modifier = Modifier.size(size).clip(RoundedCornerShape(size * 0.3f)).background(Brush.linearGradient(colors)),
-        contentAlignment = Alignment.Center
-    ) {
-        when {
-            isText -> Icon(Icons.Rounded.TextFields, null, tint = Color.White, modifier = Modifier.size(size * 0.5f))
-            icon != null -> Icon(icon, null, tint = Color.White, modifier = Modifier.size(size * 0.5f))
-            else -> Text(extLabel(name), color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = (size.value * 0.23f).sp, maxLines = 1)
-        }
+/** The icon for a kind of file, shown on its document. */
+fun kindIcon(name: String): ImageVector {
+    val n = name.lowercase()
+    return when {
+        KINDS[0].first.containsMatchIn(n) -> Icons.Rounded.Image
+        KINDS[1].first.containsMatchIn(n) -> Icons.Rounded.Movie
+        KINDS[2].first.containsMatchIn(n) -> Icons.Rounded.AudioFile
+        KINDS[3].first.containsMatchIn(n) -> Icons.Rounded.PictureAsPdf
+        Regex("\\.(xlsx?|xlsm|ods|csv|tsv)$").containsMatchIn(n) -> Icons.Rounded.TableChart
+        Regex("\\.(pptx?|odp|key)$").containsMatchIn(n) -> Icons.Rounded.Slideshow
+        KINDS[4].first.containsMatchIn(n) -> Icons.Rounded.Description
+        KINDS[5].first.containsMatchIn(n) -> Icons.Rounded.FolderZip
+        KINDS[6].first.containsMatchIn(n) -> Icons.Rounded.Android
+        KINDS[7].first.containsMatchIn(n) -> Icons.Rounded.Code
+        else -> Icons.Rounded.Article
     }
 }
 
-/** A small preview of an image/video Uri (Android 10+), loaded off the main thread. */
+/**
+ * A file drawn as a document: a small page with a folded corner and an icon for its kind, in the
+ * kind's colour. The extension goes in the text next to it, not inside the icon.
+ */
+@Composable
+fun FileBadge(name: String, isText: Boolean = false, size: Dp = 44.dp, icon: ImageVector? = null) {
+    val base = when {
+        isText -> TEXT_COLORS[1]
+        icon != null -> Ui.Blue
+        else -> kindColors(name)[1]
+    }
+    val glyph = icon ?: if (isText) Icons.Rounded.TextFields else kindIcon(name)
+    val dark = isDarkUi()
+    val ink = if (dark) androidx.compose.ui.graphics.lerp(base, Color.White, 0.35f) else base
+    val paper = if (dark) Color(0xFF2B2F37) else Color.White
+    val edge = androidx.compose.ui.graphics.lerp(base, MaterialTheme.colorScheme.outlineVariant, 0.6f)
+    val fold = androidx.compose.ui.graphics.lerp(paper, base, if (dark) 0.35f else 0.2f)
+    Box(
+        modifier = Modifier.size(size).drawBehind {
+            val w = this.size.width
+            val h = this.size.height
+            val l = w * 0.13f; val r = w * 0.87f; val t = h * 0.03f; val btm = h * 0.97f
+            val c = (r - l) * 0.34f
+            val k = w * 0.08f
+            val stroke = Stroke(width = 1.2.dp.toPx())
+            val page = Path().apply {
+                moveTo(l + k, t); lineTo(r - c, t); lineTo(r, t + c); lineTo(r, btm - k)
+                quadraticBezierTo(r, btm, r - k, btm); lineTo(l + k, btm)
+                quadraticBezierTo(l, btm, l, btm - k); lineTo(l, t + k)
+                quadraticBezierTo(l, t, l + k, t); close()
+            }
+            drawPath(page, paper)
+            drawPath(page, edge, style = stroke)
+            val corner = Path().apply { moveTo(r - c, t); lineTo(r - c, t + c - k); quadraticBezierTo(r - c, t + c, r - c + k, t + c); lineTo(r, t + c); close() }
+            drawPath(corner, fold)
+            drawPath(corner, edge, style = stroke)
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(glyph, null, tint = ink, modifier = Modifier.padding(top = size * 0.12f).size(size * 0.4f))
+    }
+}
+
+/** A small preview of an image/video Uri, loaded off the main thread. */
 @Composable
 fun rememberThumbnail(uri: Uri?, enabled: Boolean): ImageBitmap? {
     val context = LocalContext.current
     val state = produceState<ImageBitmap?>(null, uri, enabled) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri != null && enabled) {
+        if (uri != null && enabled) {
             value = withContext(Dispatchers.IO) {
-                try {
-                    context.contentResolver.loadThumbnail(uri, android.util.Size(480, 480), null).asImageBitmap()
-                } catch (_: Exception) { null }
+                // The system thumbnail first (it also covers videos); if the provider can't make one,
+                // or it's a plain file, decode a downsampled copy of the picture itself.
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme == "content") runCatching { context.contentResolver.loadThumbnail(uri, android.util.Size(480, 480), null).asImageBitmap() }.getOrNull() else null)
+                    ?: decodeSampled(context, uri, 640)
             }
         }
     }
     return state.value
 }
+
+/** A picture from a Uri, decoded at about `target` px on its long side (images only). */
+fun decodeSampled(context: android.content.Context, uri: Uri, target: Int): ImageBitmap? = runCatching {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= target) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) }?.asImageBitmap()
+}.getOrNull()
 
 /** A file badge that turns into a real thumbnail for photos and videos. */
 @Composable
@@ -291,14 +360,18 @@ fun MediaBox(t: TransferRecord, modifier: Modifier = Modifier) {
         return
     }
     val bmp = rememberThumbnail(t.previewUri(), isVisualName(t.fileName) && t.state == TransferState.COMPLETED)
-    Box(modifier.background(Brush.linearGradient(kindColors(t.fileName))), contentAlignment = Alignment.Center) {
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
         if (bmp != null) {
-            Image(bmp, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            // The picture settles in (fade + slight zoom-out) as soon as its thumbnail is ready.
+            val reveal = remember(bmp) { androidx.compose.animation.core.Animatable(0f) }
+            androidx.compose.runtime.LaunchedEffect(bmp) { reveal.animateTo(1f, tween(450, easing = androidx.compose.animation.core.FastOutSlowInEasing)) }
+            Image(bmp, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().graphicsLayer {
+                alpha = reveal.value
+                val s = 1.08f - 0.08f * reveal.value
+                scaleX = s; scaleY = s
+            })
         } else {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Rounded.InsertDriveFile, null, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(26.dp))
-                Text(extLabel(t.fileName), color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, letterSpacing = 1.sp)
-            }
+            FileBadge(t.fileName, size = 48.dp)
         }
     }
 }
@@ -361,17 +434,20 @@ fun ScenicArt(variant: Int, modifier: Modifier = Modifier) {
 
 // ---- avatars & rings ---------------------------------------------------------------------------
 
-/** A progress arc around an avatar while files are moving. */
+/** A progress arc (blue→cyan, or a solid [color]) that glides with the progress it is given. */
 @Composable
-fun ProgressRing(progress: Float, modifier: Modifier = Modifier, stroke: Dp = 3.dp, color: Color = Ui.Blue, track: Color = Color.Transparent) {
-    val animated by animateFloatAsState(progress.coerceIn(0f, 1f), tween(300), label = "ring")
+fun ProgressRing(progress: Float, modifier: Modifier = Modifier, stroke: Dp = 3.dp, color: Color? = null, track: Color = Color.Transparent) {
+    val animated = glide(progress, "ring")
     Canvas(modifier) {
         val w = stroke.toPx()
         val inset = w / 2
         val arcSize = androidx.compose.ui.geometry.Size(size.width - w, size.height - w)
         val topLeft = Offset(inset, inset)
         if (track != Color.Transparent) drawArc(track, 0f, 360f, false, topLeft, arcSize, style = Stroke(w))
-        if (animated > 0f) drawArc(color, -90f, 360f * animated, false, topLeft, arcSize, style = Stroke(w, cap = StrokeCap.Round))
+        if (animated > 0f) drawRotate(-90f) {
+            val brush = if (color != null) androidx.compose.ui.graphics.SolidColor(color) else Brush.sweepGradient(listOf(FlowStart, FlowEnd, FlowStart))
+            drawArc(brush, 0f, 360f * animated, false, topLeft, arcSize, style = Stroke(w, cap = StrokeCap.Round))
+        }
     }
 }
 
@@ -414,24 +490,39 @@ fun PersonBubble(device: Device, activity: DeviceActivity?, label: String = devi
         modifier = Modifier.width(size + 18.dp).bounceClick(onClick = onClick)
     ) {
         Box(Modifier.size(size + 8.dp), contentAlignment = Alignment.Center) {
-            if (busy) ProgressRing(maxOf(0.03f, activity?.progress ?: 0f), Modifier.fillMaxSize(), track = MaterialTheme.colorScheme.outlineVariant)
-            Avatar(device.name, device.avatarIndex, size, Modifier.alpha(if (device.isConnected) 1f else 0.45f))
-            val outcome = if (busy) null else activity?.outcome
-            when {
-                outcome != null -> Box(
-                    Modifier.align(Alignment.BottomEnd).size(22.dp).clip(CircleShape).background(ring).padding(2.dp).clip(CircleShape)
-                        .background(if (outcome == Outcome.SENT) Ui.Green else Ui.Red),
-                    contentAlignment = Alignment.Center
-                ) { Icon(if (outcome == Outcome.SENT) Icons.Rounded.Check else Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(13.dp)) }
-                device.isConnected -> Box(
-                    Modifier.align(Alignment.BottomEnd).offset((-3).dp, (-3).dp).size(15.dp).clip(CircleShape).background(ring).padding(2.5.dp)
-                        .clip(CircleShape).background(Ui.Green)
-                )
-            }
+            ActivityRing(busy, activity?.progress ?: 0f, activity?.outcome, Modifier.fillMaxSize(), track = MaterialTheme.colorScheme.outlineVariant)
+            val breathe = if (busy) {
+                val inf = rememberInfiniteTransition(label = "breathe")
+                inf.animateFloat(1f, 0.95f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "b").value
+            } else 1f
+            Avatar(device.name, device.avatarIndex, size, Modifier.graphicsLayer { scaleX = breathe; scaleY = breathe }.alpha(if (device.isConnected) 1f else 0.45f), photo = device.photo)
+            OutcomeBadge(if (busy) null else activity?.outcome, ring, Modifier.align(Alignment.BottomEnd))
+            if ((if (busy) null else activity?.outcome) == null && device.isConnected) Box(
+                Modifier.align(Alignment.BottomEnd).offset((-3).dp, (-3).dp).size(15.dp).clip(CircleShape).background(ring).padding(2.5.dp)
+                    .clip(CircleShape).background(Ui.Green)
+            )
         }
         Spacer(Modifier.height(6.dp))
         Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (busy) Text("${((activity?.progress ?: 0f) * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = Ui.Blue, fontWeight = FontWeight.SemiBold)
+        if (busy) Text("${(glide(activity?.progress ?: 0f, "pct") * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = Ui.Blue, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** The ✓ / ✕ that pops onto a device picture after a run, with a springy entrance. */
+@Composable
+fun OutcomeBadge(outcome: Outcome?, ring: Color, modifier: Modifier = Modifier) {
+    var last by remember { mutableStateOf(outcome) }
+    if (outcome != null) last = outcome
+    androidx.compose.animation.AnimatedVisibility(
+        outcome != null, modifier,
+        enter = androidx.compose.animation.scaleIn(spring(dampingRatio = 0.45f, stiffness = 500f)) + androidx.compose.animation.fadeIn(),
+        exit = androidx.compose.animation.scaleOut(tween(200)) + androidx.compose.animation.fadeOut(tween(200))
+    ) {
+        val ok = last != Outcome.FAILED
+        Box(
+            Modifier.size(22.dp).clip(CircleShape).background(ring).padding(2.dp).clip(CircleShape).background(if (ok) Ui.Green else Ui.Red),
+            contentAlignment = Alignment.Center
+        ) { Icon(if (ok) Icons.Rounded.Check else Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(13.dp)) }
     }
 }
 
@@ -562,7 +653,9 @@ fun TransferRow(t: TransferRecord, vm: HomeViewModel, showDevice: Boolean = true
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        ThumbBadge(t.fileName, if (t.state == TransferState.COMPLETED) t.previewUri() else null, null, 48.dp, isText = isText)
+        Box(Modifier.doneBounce(t.state == TransferState.COMPLETED, 0.12f).clip(RoundedCornerShape(30)).flowLight(t.state == TransferState.TRANSFERRING && !isText, up = !t.isIncoming)) {
+            ThumbBadge(t.fileName, if (t.state == TransferState.COMPLETED) t.previewUri() else null, null, 48.dp, isText = isText)
+        }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -589,11 +682,7 @@ fun TransferRow(t: TransferRecord, vm: HomeViewModel, showDevice: Boolean = true
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
-            if (t.isActive && !isText) {
-                Spacer(Modifier.height(6.dp))
-                if (t.state == TransferState.PENDING) LinearProgressIndicator(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape), color = Ui.Blue)
-                else ThinProgress(t.progress)
-            }
+            if (!isText) TransferProgress(t.state, t.progress)
         }
         Spacer(Modifier.width(6.dp))
         RowActions(t, vm)
@@ -601,7 +690,7 @@ fun TransferRow(t: TransferRecord, vm: HomeViewModel, showDevice: Boolean = true
 }
 
 @Composable
-private fun RowActions(t: TransferRecord, vm: HomeViewModel) {
+internal fun RowActions(t: TransferRecord, vm: HomeViewModel) {
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         when {
             t.isActive && t.type == TransferType.FILE -> SmallAction(Icons.Rounded.Close, "Cancel") { vm.cancelTransfer(t.id) }
@@ -629,13 +718,7 @@ fun SmallAction(icon: ImageVector, label: String, onClick: () -> Unit) {
 }
 
 @Composable
-fun ThinProgress(progress: Float) {
-    LinearProgressIndicator(
-        progress = { progress },
-        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-        color = Ui.Blue, trackColor = MaterialTheme.colorScheme.outlineVariant
-    )
-}
+fun ThinProgress(progress: Float) = FlowBar(progress)
 
 /** A quiet empty message inside a list. */
 @Composable

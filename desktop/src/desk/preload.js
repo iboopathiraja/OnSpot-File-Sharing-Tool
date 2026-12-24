@@ -1,0 +1,52 @@
+'use strict';
+// Bridge for OnSpot Desk windows only. Each window can drive only its own phone display.
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+const invoke = (ch) => (...a) => ipcRenderer.invoke(ch, ...a);
+const on = (ch) => (cb) => ipcRenderer.on(ch, (_e, v) => cb(v));
+
+contextBridge.exposeInMainWorld('desk', {
+  init: invoke('desk:init'),
+  start: invoke('desk:start'),
+  resize: invoke('desk:resize'),
+  keyframe: invoke('desk:keyframe'),
+  input: (m) => ipcRenderer.send('desk:input', m),
+  apps: invoke('desk:apps'),
+  launch: invoke('desk:launch'),
+  openAppWindow: invoke('desk:open-app-window'),
+  openWindow: invoke('desk:open-window'),
+  tasks: invoke('desk:tasks'),
+  view: invoke('desk:view'),
+  clearNotes: invoke('desk:notes-clear'),
+  titlebar: invoke('desk:titlebar'),
+  task: invoke('desk:task'),
+  screen: invoke('desk:screen'),
+  rotate: invoke('desk:rotate'),
+  sound: invoke('desk:sound'),
+  fitWindow: invoke('desk:fit-window'),
+  recStart: invoke('desk:rec-start'),
+  recChunk: (u8) => ipcRenderer.send('desk:rec-chunk', u8),
+  recStop: invoke('desk:rec-stop'),
+  pin: invoke('desk:pin'),
+  panel: invoke('desk:panel'),
+  status: invoke('desk:status'),
+  syncClipboard: invoke('desk:sync-clipboard'),
+  menu: invoke('desk:menu'),
+  fullscreen: invoke('desk:fullscreen'),
+  dropFiles: invoke('desk:drop-files'),
+  sendFiles: invoke('desk:send-files'),
+  phoneClipboard: invoke('desk:phone-clipboard'),
+  screenshot: invoke('desk:screenshot'),
+  showFile: invoke('desk:show-file'),
+  pathForFile: (f) => webUtils.getPathForFile(f),
+  onVideo: on('desk:video'),
+  onAudio: on('desk:audio'),
+  onAudioFormat: on('desk:audio-format'),
+  onFormat: on('desk:format'),
+  onEnded: on('desk:ended'),
+  onToast: on('desk:toast'),
+  onPinned: on('desk:pinned'),
+  onOptions: on('desk:options'),
+  onNotes: on('desk:notes'),
+  onTheme: on('desk:theme'),
+});

@@ -20,12 +20,19 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.beyondzero.onspot.R
 import com.beyondzero.onspot.data.network.DiscoveryManager
+import com.beyondzero.onspot.data.profile.ProfilePhotos
+import com.beyondzero.onspot.data.notify.RichNotifications
 import com.beyondzero.onspot.data.network.NetworkState
 import com.beyondzero.onspot.data.network.NetworkStatusObserver
 import com.beyondzero.onspot.data.settings.SettingsManager
 import com.beyondzero.onspot.data.transfer.TransferManager
 import com.beyondzero.onspot.domain.model.ClipboardState
 import com.beyondzero.onspot.domain.model.Device
+import com.beyondzero.onspot.domain.model.OutgoingPair
+import com.beyondzero.onspot.domain.model.PairRequest
+import com.beyondzero.onspot.domain.model.PairState
+import com.beyondzero.onspot.data.security.Identity
+import com.beyondzero.onspot.data.security.KeyMismatchException
 import com.beyondzero.onspot.domain.model.TransferRecord
 import com.beyondzero.onspot.domain.model.TransferState
 import com.beyondzero.onspot.domain.model.TransferType
@@ -66,6 +73,7 @@ import java.util.concurrent.ConcurrentHashMap
 @OptIn(FlowPreview::class)
 class FlowshareCore private constructor(context: Context) {
     private val appContext = context.applicationContext
+    private val photosReady = ProfilePhotos.init(appContext)
     private val coreScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -86,8 +94,33 @@ class FlowshareCore private constructor(context: Context) {
     private val _connectionMode = MutableStateFlow(settingsManager.connectionMode)
     val connectionMode: StateFlow<String> = _connectionMode
 
-    private val _receiveNearbyOnly = MutableStateFlow(settingsManager.receiveFromNearbyOnly)
-    val receiveNearbyOnly: StateFlow<Boolean> = _receiveNearbyOnly
+    /** This phone's certificate fingerprint (protocol 2). */
+    val fingerprint: String get() = transferManager.fingerprint
+
+    /** Paired devices: certificate fingerprint -> name. Only these may send to this phone. */
+    private val _paired = MutableStateFlow(settingsManager.pairedDevices)
+    val paired: StateFlow<Map<String, String>> = _paired
+
+    /** Pairing requests this phone sent and is waiting on, by fingerprint. */
+    private val _pairOut = MutableStateFlow<Map<String, OutgoingPair>>(emptyMap())
+    private val pairTimeouts = ConcurrentHashMap<String, Job>()
+
+    /** The outgoing pairing whose code is on screen right now (null = no dialog). */
+    private val _pairDialog = MutableStateFlow<OutgoingPair?>(null)
+    val pairDialog: StateFlow<OutgoingPair?> = _pairDialog
+
+    /** Someone asked to pair with this phone and the user hasn't answered yet. */
+    private val _pairRequest = MutableStateFlow<PairRequest?>(null)
+    val pairRequest: StateFlow<PairRequest?> = _pairRequest
+
+    /** This phone's own profile photo id (null = it uses the preset picture). */
+    private val _selfPhoto = MutableStateFlow(settingsManager.customAvatar?.takeIf { ProfilePhotos.has(it) })
+    val selfPhoto: StateFlow<String?> = _selfPhoto
+
+    /** Photos paired devices sent us: fingerprint -> photo id (kept across restarts). */
+    private val _peerPhotos = MutableStateFlow(settingsManager.peerPhotos.filterValues { ProfilePhotos.has(it) })
+    /** Which photo id each device already got from us this session (fingerprint -> id). */
+    private val avatarSent = ConcurrentHashMap<String, String>()
 
     private val _identity = MutableStateFlow(settingsManager.deviceName to settingsManager.avatarIndex)
     /** This phone's own (name, avatarIndex). */
@@ -102,19 +135,39 @@ class FlowshareCore private constructor(context: Context) {
     /** Every device seen this session (offline ones stay listed, greyed out). id = IP. */
     private val _knownDevices = MutableStateFlow<Map<String, Device>>(emptyMap())
     private val _deviceLastActivity = MutableStateFlow<Map<String, Long>>(emptyMap())
-    /** Clipboard handshake state per device id; absent = OFF. */
+    /**
+     * Clipboard handshake state per certificate fingerprint; absent = OFF. Tied to the key it was
+     * approved with, so another device using the same name or address can't inherit it.
+     */
     private val _clipboard = MutableStateFlow<Map<String, ClipboardState>>(emptyMap())
 
+    private val security = combine(_clipboard, _paired, _pairOut) { c, p, o -> Triple(c, p, o) }
+
     val devices: StateFlow<List<Device>> = combine(
-        _knownDevices, discoveryManager.discoveredDevices, _deviceLastActivity, _clipboard
-    ) { known, active, activity, clip ->
+        _knownDevices, discoveryManager.discoveredDevices, _deviceLastActivity, security, _peerPhotos
+    ) { known, active, activity, (clip, paired, pairOut), photos ->
         val map = known.mapValues { it.value.copy(isConnected = false) }.toMutableMap()
+        val announced = HashMap<String, DiscoveryManager.DiscoveredDevice>()
         active.forEach {
             val id = it.host.hostAddress ?: return@forEach
-            map[id] = Device(id, displayName(it.name), true, it.avatarIndex)
+            announced[id] = it
+            map[id] = Device(id, displayName(it.name), true, it.avatarIndex, fingerprint = it.fingerprint)
         }
         map.values.map { d ->
-            d.copy(clipboard = clip[d.id] ?: ClipboardState.OFF, lastActivity = activity[d.id] ?: 0L)
+            val fp = d.fingerprint
+            val pair = when {
+                fp == null -> PairState.NONE
+                paired.containsKey(fp) -> PairState.PAIRED
+                pairOut.containsKey(fp) -> PairState.PENDING
+                else -> PairState.NONE
+            }
+            d.copy(
+                clipboard = (fp?.let { clip[it] } ?: ClipboardState.OFF).takeIf { pair == PairState.PAIRED } ?: ClipboardState.OFF,
+                lastActivity = activity[d.id] ?: 0L,
+                pair = pair,
+                pairCode = if (pair == PairState.PENDING) pairOut[fp]?.code else null,
+                photo = photoFor(fp, announced[d.id], photos)
+            )
         }.sortedWith(compareByDescending<Device> { it.isConnected }
             .thenByDescending { it.lastActivity }
             .thenBy { it.name.lowercase() })
@@ -139,10 +192,11 @@ class FlowshareCore private constructor(context: Context) {
                     val m = known.toMutableMap()
                     active.forEach {
                         val id = it.host.hostAddress ?: return@forEach
-                        m[id] = Device(id, displayName(it.name), true, it.avatarIndex)
+                        m[id] = Device(id, displayName(it.name), true, it.avatarIndex, fingerprint = it.fingerprint)
                     }
                     m
                 }
+                active.forEach { pushAvatar(it) }
             }
         }
         // History is written a second after it settles, not on every progress tick.
@@ -168,9 +222,60 @@ class FlowshareCore private constructor(context: Context) {
 
     private fun displayName(serviceName: String) = serviceName.removePrefix("OnSpot_")
 
-    private fun nameFor(deviceId: String): String =
+    /**
+     * The photo to show for a device. While it is online and can do photos, only the photo it is
+     * announcing right now counts (so switching back to a preset shows at once); offline, the last
+     * photo we got from it.
+     */
+    private fun photoFor(fp: String?, live: DiscoveryManager.DiscoveredDevice?, photos: Map<String, String>): String? {
+        val stored = fp?.let { photos[it] }?.takeIf { ProfilePhotos.has(it) } ?: return null
+        if (live != null && live.photoCapable) return stored.takeIf { it == live.avatarHash }
+        return stored
+    }
+
+    // ---- profile photo ----------------------------------------------------------------------------
+
+    /** Imports a picture from the gallery as a (not yet applied) profile photo; returns its id. */
+    suspend fun importPhoto(uri: android.net.Uri): String? = withContext(Dispatchers.IO) {
+        ProfilePhotos.importFromUri(appContext, uri)
+    }
+
+    /** Uses photo [id] (from [importPhoto]) as this phone's picture, or the preset when null. */
+    fun setPhoto(id: String?) {
+        val next = id?.takeIf { ProfilePhotos.has(it) }
+        if (next == _selfPhoto.value) return
+        settingsManager.customAvatar = next
+        _selfPhoto.value = next
+        avatarSent.clear()
+        restartDiscovery() // re-announces "ah"; paired PCs get the photo when they show up again
+    }
+
+    /** Sends our photo to a paired device whose app can show it, once per session per photo. */
+    private fun pushAvatar(d: DiscoveryManager.DiscoveredDevice?) {
+        val id = _selfPhoto.value ?: return
+        val fp = d?.fingerprint ?: return
+        if (!d.photoCapable || !_paired.value.containsKey(fp) || avatarSent[fp] == id) return
+        val data = ProfilePhotos.bytes(id) ?: return
+        avatarSent[fp] = id
+        coreScope.launch {
+            try {
+                transferManager.sendAvatar(id, data, d.host, d.port, fp)
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                avatarSent.remove(fp, id) // try again next time it is seen
+            }
+        }
+    }
+
+    private fun onAvatarReceived(fp: String, id: String, data: ByteArray) {
+        if (!_paired.value.containsKey(fp) || !ProfilePhotos.putReceived(id, data)) return
+        _peerPhotos.update { it + (fp to id) }
+        settingsManager.peerPhotos = _peerPhotos.value
+    }
+
+    private fun nameFor(deviceId: String, fp: String? = null): String =
         devices.value.find { it.id == deviceId }?.name
             ?: _knownDevices.value[deviceId]?.name
+            ?: fp?.let { _paired.value[it] }
             ?: deviceId
 
     private fun toast(msg: String) = mainHandler.post { Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show() }
@@ -179,14 +284,23 @@ class FlowshareCore private constructor(context: Context) {
     // ---- receiving ----------------------------------------------------------------------
 
     private val listener = object : TransferManager.Listener {
-        override fun shouldAccept(host: String): Boolean =
-            !_receiveNearbyOnly.value || discoveryManager.discoveredDevices.value.any { it.host.hostAddress == host }
+        /**
+         * Every connection is TLS with a client certificate. Anything but a pairing request must
+         * come from a key the user paired with.
+         */
+        override fun refuseReason(fp: String, type: TransferType): String? = when {
+            type == TransferType.PAIR_REQUEST -> null
+            type == TransferType.PAIR_RESPONSE -> if (_pairOut.value.containsKey(fp)) null else "Unexpected"
+            !_paired.value.containsKey(fp) -> "Not a paired device. Pair with it first"
+            else -> null
+        }
 
-        override fun onIncomingStarted(id: String, host: String, fileName: String, size: Long) {
-            touch(host)
+        override fun onIncomingStarted(id: String, host: String, fp: String, fileName: String, size: Long) {
+            val deviceId = deviceIdFor(host, fp)
+            touch(deviceId)
             _recentTransfers.update {
                 it + TransferRecord(
-                    id = id, deviceId = host, deviceName = nameFor(host), fileName = fileName,
+                    id = id, deviceId = deviceId, deviceName = nameFor(deviceId, fp), fileName = fileName,
                     sizeInBytes = size, state = TransferState.TRANSFERRING, isIncoming = true,
                     startedAt = System.currentTimeMillis()
                 )
@@ -212,26 +326,44 @@ class FlowshareCore private constructor(context: Context) {
             }
         }
 
-        override fun onIncomingRejected(host: String, fileName: String, reason: String) {
+        override fun onIncomingRejected(host: String, fp: String, fileName: String, reason: String) {
+            val deviceId = deviceIdFor(host, fp)
             _recentTransfers.update {
                 it + TransferRecord(
-                    id = UUID.randomUUID().toString(), deviceId = host, deviceName = nameFor(host),
+                    id = UUID.randomUUID().toString(), deviceId = deviceId, deviceName = nameFor(deviceId, fp),
                     fileName = fileName, sizeInBytes = 0, state = TransferState.FAILED, isIncoming = true,
                     error = "Blocked: $reason"
                 )
             }
         }
 
-        override fun onText(host: String, type: TransferType, text: String) {
-            mainHandler.post { handleText(host, type, text) }
+        override fun onText(host: String, fp: String, type: TransferType, text: String) {
+            mainHandler.post { handleText(host, fp, type, text) }
+        }
+
+        override fun onAvatar(host: String, fp: String, id: String, data: ByteArray) {
+            onAvatarReceived(fp, id, data) // decoding runs here, on the receiving thread
         }
     }
 
-    private fun handleText(deviceId: String, type: TransferType, text: String) {
+    /** The device holding certificate [fp] (an online one first), else whatever is at [host]. */
+    private fun deviceIdFor(host: String, fp: String): String =
+        discoveryManager.discoveredDevices.value.find { it.fingerprint == fp }?.host?.hostAddress
+            ?: _knownDevices.value.values.find { it.fingerprint == fp }?.id
+            ?: host
+
+    private fun handleText(host: String, fp: String, type: TransferType, text: String) {
+        val deviceId = deviceIdFor(host, fp)
         touch(deviceId)
         when (type) {
+            TransferType.PAIR_REQUEST -> onPairRequest(host, fp, text)
+            TransferType.PAIR_RESPONSE -> onPairResponse(fp, text == "true")
+            TransferType.UNPAIR -> {
+                setPaired(fp, null)
+                setClip(fp, ClipboardState.OFF)
+            }
             TransferType.CLIPBOARD -> {
-                if (_clipboard.value[deviceId] == ClipboardState.ON && text != lastReceivedClipboardText) {
+                if (_clipboard.value[fp] == ClipboardState.ON && text != lastReceivedClipboardText) {
                     lastReceivedClipboardText = text
                     try {
                         clipboardManager.setPrimaryClip(ClipData.newPlainText("OnSpot", text))
@@ -240,18 +372,18 @@ class FlowshareCore private constructor(context: Context) {
                 }
             }
             TransferType.CLIPBOARD_REQUEST -> {
-                val device = devices.value.find { it.id == deviceId }
-                    ?: Device(deviceId, nameFor(deviceId), true)
+                val device = devices.value.find { it.id == deviceId }?.copy(fingerprint = fp)
+                    ?: Device(deviceId, nameFor(deviceId, fp), true, fingerprint = fp)
                 _pendingClipboardRequest.value = device
             }
             TransferType.CLIPBOARD_RESPONSE -> {
                 // Only a reply to a request *we* sent counts; an unsolicited "true" is ignored.
-                if (_clipboard.value[deviceId] != ClipboardState.PENDING) return
+                if (_clipboard.value[fp] != ClipboardState.PENDING) return
                 if (text == "true") {
-                    setClip(deviceId, ClipboardState.ON)
+                    setClip(fp, ClipboardState.ON)
                     event("Clipboard sync is on with ${nameFor(deviceId)}")
                 } else {
-                    setClip(deviceId, ClipboardState.OFF)
+                    setClip(fp, ClipboardState.OFF)
                     event("${nameFor(deviceId)} declined clipboard sync")
                 }
             }
@@ -264,7 +396,7 @@ class FlowshareCore private constructor(context: Context) {
                 _recentTransfers.update { it + rec }
                 notifyReceived(rec)
             }
-            TransferType.FILE -> {}
+            TransferType.FILE, TransferType.AVATAR -> {} // handled by their own receive paths
         }
     }
 
@@ -272,8 +404,131 @@ class FlowshareCore private constructor(context: Context) {
         _deviceLastActivity.update { it + (deviceId to System.currentTimeMillis()) }
     }
 
-    private fun setClip(deviceId: String, state: ClipboardState) {
-        _clipboard.update { if (state == ClipboardState.OFF) it - deviceId else it + (deviceId to state) }
+    private fun setClip(fp: String, state: ClipboardState) {
+        _clipboard.update { if (state == ClipboardState.OFF) it - fp else it + (fp to state) }
+    }
+
+    // ---- pairing ------------------------------------------------------------------------------
+
+    private fun setPaired(fp: String, name: String?) {
+        val next = if (name != null) _paired.value + (fp to name) else _paired.value - fp
+        settingsManager.pairedDevices = next
+        _paired.value = next
+    }
+
+    private fun onPairRequest(host: String, fp: String, theirName: String) {
+        val known = findDeviceByFp(fp)
+        val name = known?.let { displayName(it.name) } ?: theirName.trim().take(40).ifEmpty { host }
+        if (_paired.value.containsKey(fp)) {
+            // They lost the pairing but we still trust this key: just confirm.
+            replyPair(fp, host, true)
+            return
+        }
+        val req = PairRequest(fp, name, host, Identity.pairingCode(fingerprint, fp))
+        _pairRequest.value = req
+        notifyPairRequest(req)
+    }
+
+    private fun onPairResponse(fp: String, approved: Boolean) {
+        val out = _pairOut.value[fp] ?: return
+        clearPairOut(fp)
+        if (approved) {
+            setPaired(fp, out.name)
+            event("Paired with ${out.name}")
+            pushAvatar(findDeviceByFp(fp))
+        } else {
+            event("${out.name} declined pairing")
+        }
+    }
+
+    private fun clearPairOut(fp: String) {
+        pairTimeouts.remove(fp)?.cancel()
+        _pairOut.update { it - fp }
+        if (_pairDialog.value?.fingerprint == fp) _pairDialog.value = null
+    }
+
+    /**
+     * Asks a nearby device to pair. Both screens then show the same 6-digit code; pairing completes
+     * when the user on the other device checks it and accepts.
+     */
+    fun pair(deviceId: String) {
+        val d = findDevice(deviceId) ?: run { event("${nameFor(deviceId)} is offline"); return }
+        val fp = d.fingerprint ?: run { event("${displayName(d.name)} needs the latest version of OnSpot"); return }
+        val name = displayName(d.name)
+        if (_paired.value.containsKey(fp)) { event("Already paired with $name"); return }
+        val req = OutgoingPair(fp, name, Identity.pairingCode(fingerprint, fp))
+        pairTimeouts.remove(fp)?.cancel()
+        _pairOut.update { it + (fp to req) }
+        _pairDialog.value = req
+        pairTimeouts[fp] = coreScope.launch {
+            delay(PAIR_TIMEOUT_MS)
+            if (_pairOut.value.containsKey(fp)) {
+                clearPairOut(fp)
+                event("$name didn't answer the pairing request")
+            }
+        }
+        coreScope.launch {
+            try {
+                transferManager.sendText(settingsManager.deviceName, d.host, d.port, fp, TransferType.PAIR_REQUEST)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                clearPairOut(fp)
+                event(failureText(e, name))
+            }
+        }
+    }
+
+    /** Stops waiting for an answer to our pairing request. */
+    fun cancelPair(fp: String) = clearPairOut(fp)
+
+    /** Hides the "compare this code" dialog; the request keeps waiting in the background. */
+    fun dismissPairDialog() { _pairDialog.value = null }
+
+    /** The user accepted or declined someone's pairing request. */
+    fun respondToPairRequest(approved: Boolean) {
+        val req = _pairRequest.value ?: return
+        _pairRequest.value = null
+        try { NotificationManagerCompat.from(appContext).cancel(req.fingerprint.hashCode()) } catch (_: Exception) {}
+        if (approved) {
+            setPaired(req.fingerprint, req.name)
+            event("Paired with ${req.name}")
+        }
+        replyPair(req.fingerprint, req.host, approved)
+        if (approved) pushAvatar(findDeviceByFp(req.fingerprint))
+    }
+
+    private fun replyPair(fp: String, host: String, approved: Boolean) {
+        val d = findDeviceByFp(fp) ?: return // can't reach them: they will time out
+        coreScope.launch {
+            try {
+                transferManager.sendText(approved.toString(), d.host, d.port, fp, TransferType.PAIR_RESPONSE)
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+        }
+    }
+
+    /** Forgets a paired device, and tells it if it is around. */
+    fun unpair(deviceId: String) {
+        val fp = devices.value.find { it.id == deviceId }?.fingerprint ?: return
+        val wasPaired = _paired.value.containsKey(fp)
+        setPaired(fp, null)
+        setClip(fp, ClipboardState.OFF)
+        val d = findDeviceByFp(fp) ?: return
+        if (!wasPaired) return
+        event("Unpaired ${displayName(d.name)}")
+        coreScope.launch {
+            try {
+                transferManager.sendText("unpair", d.host, d.port, fp, TransferType.UNPAIR)
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+        }
+    }
+
+    private fun failureText(e: Exception, name: String): String = when (e) {
+        is KeyMismatchException -> "$name's security key has changed. Pair with it again."
+        else -> "Couldn't reach $name"
+    }
+
+    private fun notifyPairRequest(req: PairRequest) {
+        val device = devices.value.find { it.id == req.host || it.fingerprint == req.fingerprint }
+        RichNotifications.pairRequest(appContext, req.name, req.code, device, req.fingerprint.hashCode())
     }
 
     // ---- clipboard sync ---------------------------------------------------------------------
@@ -284,8 +539,10 @@ class FlowshareCore private constructor(context: Context) {
         coreScope.launch {
             for (device in targets) {
                 val d = findDevice(device.id) ?: continue
+                val fp = d.fingerprint ?: continue
+                if (_clipboard.value[fp] != ClipboardState.ON) continue
                 try {
-                    transferManager.sendText(text, d.host, d.port, TransferType.CLIPBOARD)
+                    transferManager.sendText(text, d.host, d.port, fp, TransferType.CLIPBOARD)
                 } catch (e: CancellationException) { throw e } catch (_: Exception) { /* peer gone; next copy retries */ }
             }
         }
@@ -293,36 +550,41 @@ class FlowshareCore private constructor(context: Context) {
 
     /** Turns clipboard sync on (asks the other device first) or off. */
     fun toggleClipboardShare(deviceId: String) {
-        when (_clipboard.value[deviceId] ?: ClipboardState.OFF) {
-            ClipboardState.ON, ClipboardState.PENDING -> setClip(deviceId, ClipboardState.OFF)
+        val fp = devices.value.find { it.id == deviceId }?.fingerprint
+        when (fp?.let { _clipboard.value[it] } ?: ClipboardState.OFF) {
+            ClipboardState.ON, ClipboardState.PENDING -> fp?.let { setClip(it, ClipboardState.OFF) }
             ClipboardState.OFF -> requestClipboardShare(deviceId)
         }
     }
 
     fun requestClipboardShare(deviceId: String) {
-        val device = findDevice(deviceId) ?: run { event("${nameFor(deviceId)} is offline"); return }
-        setClip(deviceId, ClipboardState.PENDING)
+        val device = sendable(deviceId) ?: return
+        val fp = device.fingerprint!!
+        setClip(fp, ClipboardState.PENDING)
         coreScope.launch {
             try {
-                transferManager.sendText("request", device.host, device.port, TransferType.CLIPBOARD_REQUEST)
+                transferManager.sendText("request", device.host, device.port, fp, TransferType.CLIPBOARD_REQUEST)
                 event("Asked ${nameFor(deviceId)} to allow clipboard sync…")
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                setClip(deviceId, ClipboardState.OFF)
-                event("Couldn't reach ${nameFor(deviceId)}")
+                setClip(fp, ClipboardState.OFF)
+                event(failureText(e, nameFor(deviceId)))
             }
         }
     }
 
     fun respondToClipboardRequest(deviceId: String, approved: Boolean) {
+        val req = _pendingClipboardRequest.value
         _pendingClipboardRequest.value = null
-        setClip(deviceId, if (approved) ClipboardState.ON else ClipboardState.OFF)
-        val device = findDevice(deviceId) ?: return
+        val fp = req?.fingerprint ?: return
+        if (!_paired.value.containsKey(fp)) return
+        setClip(fp, if (approved) ClipboardState.ON else ClipboardState.OFF)
+        val device = findDeviceByFp(fp) ?: return
         coreScope.launch {
             try {
-                transferManager.sendText(approved.toString(), device.host, device.port, TransferType.CLIPBOARD_RESPONSE)
-            } catch (e: CancellationException) { throw e } catch (_: Exception) {
-                if (approved) setClip(deviceId, ClipboardState.OFF)
-                event("Couldn't reach ${nameFor(deviceId)}")
+                transferManager.sendText(approved.toString(), device.host, device.port, fp, TransferType.CLIPBOARD_RESPONSE)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                if (approved) setClip(fp, ClipboardState.OFF)
+                event(failureText(e, nameFor(deviceId)))
             }
         }
     }
@@ -335,11 +597,6 @@ class FlowshareCore private constructor(context: Context) {
         settingsManager.connectionMode = mode
         _connectionMode.value = settingsManager.connectionMode
         restartDiscovery()
-    }
-
-    fun setReceiveNearbyOnly(on: Boolean) {
-        settingsManager.receiveFromNearbyOnly = on
-        _receiveNearbyOnly.value = on
     }
 
     /** Saves name/avatar and re-announces so other devices see the change. */
@@ -380,7 +637,7 @@ class FlowshareCore private constructor(context: Context) {
             var waited = 0
             while (transferManager.listeningPort == -1 && waited < 100) { delay(100); waited++ }
             if (transferManager.listeningPort > 0 && _isDiscovering.value) {
-                discoveryManager.registerService(transferManager.listeningPort)
+                discoveryManager.registerService(transferManager.listeningPort, fingerprint)
             }
         }
     }
@@ -400,6 +657,25 @@ class FlowshareCore private constructor(context: Context) {
 
     private fun findDevice(deviceId: String) = discoveryManager.discoveredDevices.value.find { it.host.hostAddress == deviceId }
 
+    private fun findDeviceByFp(fp: String) = discoveryManager.discoveredDevices.value.find { it.fingerprint == fp }
+
+    /**
+     * The device, if it is nearby, on the current version and paired; everything else is refused
+     * before connecting. An unpaired device gets a pairing request instead, so the user can
+     * compare codes and send again.
+     */
+    private fun sendable(deviceId: String): DiscoveryManager.DiscoveredDevice? {
+        val d = findDevice(deviceId) ?: run { event("${nameFor(deviceId)} is offline"); return null }
+        val name = displayName(d.name)
+        val fp = d.fingerprint ?: run { event("$name needs the latest version of OnSpot"); return null }
+        if (!_paired.value.containsKey(fp)) {
+            if (!_pairOut.value.containsKey(fp)) pair(deviceId) else _pairDialog.value = _pairOut.value[fp]
+            event("Pair with $name first, then send again")
+            return null
+        }
+        return d
+    }
+
     private fun updateRecord(id: String, transform: (TransferRecord) -> TransferRecord) {
         _recentTransfers.update { current -> current.map { if (it.id == id) transform(it) else it } }
     }
@@ -410,7 +686,7 @@ class FlowshareCore private constructor(context: Context) {
      */
     fun sendFiles(uris: List<Uri>, deviceId: String) {
         if (uris.isEmpty()) return
-        if (findDevice(deviceId) == null) { event("${nameFor(deviceId)} is offline"); return }
+        sendable(deviceId) ?: return
         val batchId = if (uris.size > 1) UUID.randomUUID().toString() else null
         val name = nameFor(deviceId)
         coreScope.launch {
@@ -455,11 +731,16 @@ class FlowshareCore private constructor(context: Context) {
                 updateRecord(transferId) { it.copy(state = TransferState.FAILED, retryAttempt = null, error = "Device went offline") }
                 return
             }
+            val fp = device.fingerprint
+            if (fp == null || !_paired.value.containsKey(fp)) {
+                updateRecord(transferId) { it.copy(state = TransferState.FAILED, retryAttempt = null, error = "Not paired with this device") }
+                return
+            }
             updateRecord(transferId) {
                 it.copy(state = TransferState.TRANSFERRING, startedAt = System.currentTimeMillis(), bytes = 0, progress = 0f, error = null)
             }
             try {
-                transferManager.sendFile(uri, device.host, device.port, transferId) { bytes, size ->
+                transferManager.sendFile(uri, device.host, device.port, fp, transferId) { bytes, size ->
                     updateRecord(transferId) {
                         it.copy(bytes = bytes, sizeInBytes = size, progress = if (size > 0) bytes.toFloat() / size else 1f)
                     }
@@ -471,6 +752,10 @@ class FlowshareCore private constructor(context: Context) {
                 throw e
             } catch (e: SecurityException) {
                 updateRecord(transferId) { it.copy(state = TransferState.FAILED, retryAttempt = null, error = "No longer allowed to read this file") }
+                return
+            } catch (e: KeyMismatchException) {
+                // Another attempt can't fix a different key: stop here.
+                updateRecord(transferId) { it.copy(state = TransferState.FAILED, retryAttempt = null, error = e.message) }
                 return
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive() // closed by Cancel: report it as cancelled
@@ -489,7 +774,7 @@ class FlowshareCore private constructor(context: Context) {
         val rec = _recentTransfers.value.find { it.id == transferId } ?: return
         if (rec.isIncoming || rec.type != TransferType.FILE || rec.sourceUri == null) return
         if (rec.state != TransferState.FAILED && rec.state != TransferState.CANCELLED) return
-        if (findDevice(rec.deviceId) == null) { event("${nameFor(rec.deviceId)} is offline"); return }
+        sendable(rec.deviceId) ?: return
         updateRecord(transferId) { it.copy(state = TransferState.PENDING, progress = 0f, bytes = 0, retryAttempt = null, error = null) }
         enqueue(transferId, Uri.parse(rec.sourceUri), rec.deviceId)
     }
@@ -506,7 +791,9 @@ class FlowshareCore private constructor(context: Context) {
     fun sendText(text: String, deviceId: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        val device = findDevice(deviceId) ?: run { event("${nameFor(deviceId)} is offline"); return }
+        val device = sendable(deviceId) ?: return
+        val fp = device.fingerprint!!
+        if (clean.toByteArray(Charsets.UTF_8).size > 65_000) { event("Message is too long (max ~64 KB)"); return }
         val transferId = UUID.randomUUID().toString()
         _recentTransfers.update {
             it + TransferRecord(
@@ -517,11 +804,11 @@ class FlowshareCore private constructor(context: Context) {
         }
         coreScope.launch {
             try {
-                transferManager.sendText(clean, device.host, device.port, TransferType.TEXT)
+                transferManager.sendText(clean, device.host, device.port, fp, TransferType.TEXT)
                 updateRecord(transferId) { it.copy(state = TransferState.COMPLETED, progress = 1f) }
                 touch(deviceId)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                updateRecord(transferId) { it.copy(state = TransferState.FAILED, error = "Couldn't reach ${nameFor(deviceId)}") }
+                updateRecord(transferId) { it.copy(state = TransferState.FAILED, error = failureText(e, nameFor(deviceId))) }
             }
         }
     }
@@ -630,41 +917,16 @@ class FlowshareCore private constructor(context: Context) {
     }
 
     private fun notifyReceived(rec: TransferRecord) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        try {
-            val nm = appContext.getSystemService(NotificationManager::class.java) ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                nm.createNotificationChannel(NotificationChannel(RECEIVED_CHANNEL, "Received files", NotificationManager.IMPORTANCE_DEFAULT))
-            }
-            val content: Intent = if (rec.type == TransferType.FILE && rec.localUri != null) {
-                val uri = Uri.parse(rec.localUri)
-                Intent(Intent.ACTION_VIEW).setDataAndType(uri, appContext.contentResolver.getType(uri) ?: "*/*")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            } else {
-                appContext.packageManager.getLaunchIntentForPackage(appContext.packageName) ?: return
-            }
-            val pi = PendingIntent.getActivity(
-                appContext, rec.id.hashCode(), content,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val title = if (rec.type == TransferType.TEXT) "Message from ${rec.deviceName}" else "Received from ${rec.deviceName}"
-            val body = if (rec.type == TransferType.TEXT) rec.textContent.orEmpty().take(140) else rec.fileName
-            val n = NotificationCompat.Builder(appContext, RECEIVED_CHANNEL)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setContentIntent(pi)
-                .setAutoCancel(true)
-                .build()
-            NotificationManagerCompat.from(appContext).notify(rec.id.hashCode(), n)
-        } catch (_: SecurityException) {} catch (_: Exception) {}
+        val device = devices.value.find { it.id == rec.deviceId }
+        if (rec.type == TransferType.TEXT) RichNotifications.messageReceived(appContext, rec, device, settingsManager.deviceName)
+        else RichNotifications.fileReceived(appContext, rec, device)
     }
 
     companion object {
         private const val MAX_HISTORY = 500
         private const val RECEIVED_CHANNEL = "onspot_received"
+        private const val PAIRING_CHANNEL = "onspot_pairing"
+        private const val PAIR_TIMEOUT_MS = 120_000L
 
         @Volatile
         private var instance: FlowshareCore? = null

@@ -1,121 +1,152 @@
 <div align="center">
 
-<img src="docs/images/wordmark.png" alt="OnSpot" width="420">
+<img src="docs/images/wordmark.png" alt="OnSpot" width="380">
 
-**Send files, text and your clipboard between your phone and your PC. Over your own Wi‑Fi, with no cloud and no cables.**
+**Encrypted file, text and clipboard sharing between Android and Windows, over your own network.**<br>
+No cloud, no account, no size limit. Plus a full desktop for your phone, right on the PC.
 
+[![Release](https://img.shields.io/github/v/release/iboopathiraja/OnSpot-File-Sharing-Tool?color=1d5bff&label=release)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest)
+[![Desktop CI](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/desktop.yml/badge.svg)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/desktop.yml)
+[![Android CI](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/android.yml/badge.svg)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/android.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb.svg)](LICENSE)
+<br>
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3ddc84?logo=android&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?logo=windows&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?logo=kotlin&logoColor=white)
 ![Electron](https://img.shields.io/badge/Electron-33-47848f?logo=electron&logoColor=white)
 
-<img src="docs/images/desktop-home.png" alt="OnSpot for Windows" width="820">
+<img src="docs/images/desktop-home.png" alt="OnSpot for Windows" width="860">
 
 </div>
-
----
-
-OnSpot is a small, fast way to move things between the devices on your desk. Open it on your phone and on your laptop, and they find each other on the local network. Then you can send photos, documents, folders, a quick note or your clipboard in a tap.
-
-Nothing leaves your network. There's no account, no upload and no file size limit beyond your disk space.
 
 ## Download
 
-| Platform | Download | Requirements |
-|---|---|---|
-| **Windows** | [**OnSpot-Setup.exe**](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest/download/OnSpot-Setup.exe) | Windows 10 or 11 (64-bit) |
-| **Android** | [**OnSpot.apk**](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest/download/OnSpot.apk) | Android 7.0 or newer |
+| Platform    | Package                                                                                                                     | Requirements          |
+|-------------|-----------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| **Windows** | [**OnSpot-Setup.exe**](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest/download/OnSpot-Setup.exe) | Windows 10 / 11, x64  |
+| **Android** | [**OnSpot.apk**](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest/download/OnSpot.apk)             | Android 7.0 (API 24)+ |
 
-All versions and their changes are listed on the [Releases](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases) page.
+Release notes and SHA-256 checksums are on the [Releases](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases) page.
 
-> **First install:** Windows may show *"Windows protected your PC"* because the installer isn't code-signed yet. Click **More info → Run anyway**. On Android, allow your browser or file manager to *install unknown apps* when asked.
+> [!NOTE]
+> The Windows installer is not code-signed yet, so SmartScreen may show *“Windows protected your
+> PC”*. Choose **More info → Run anyway**. On Android, allow your browser or file manager to
+> *install unknown apps*.
+
+> [!IMPORTANT]
+> This release uses **protocol v2** (TLS and pairing). Update both apps together: version 2.1.x
+> and older show up as *needs update* and cannot connect.
 
 ## Features
 
-- **Finds devices automatically** with mDNS (`_onspot._tcp`) plus a UDP fallback, so it still works on routers that block multicast.
-- **Works on Wi‑Fi or a phone hotspot.** No router? Turn on the hotspot on one device and connect the other.
-- **Send anything:** files of any size, whole folders, photos and videos, short text messages.
-- **Clipboard sync** between two devices, after both sides agree (a request/approve handshake).
-- **Live progress** with per‑device progress rings, cancel and retry, and a full activity history.
-- **Safe receiving:** files land in `Downloads/OnSpot`, names never overwrite each other, there's an optional *"only from my devices"* filter, and the free‑space check happens before a transfer starts.
-- **Profiles:** pick a name and an avatar, and the picture updates on other devices in real time.
-- **Native feel on both sides:** Jetpack Compose on Android; Mica, light/dark and accent colour on Windows 11.
+**Sharing**
+- Automatic discovery over mDNS (`_onspot._tcp`), with a UDP fallback for routers and hotspots that block multicast.
+- Files of any size, photos, links and text messages, in a chat-style conversation per device.
+- Clipboard sync behind an explicit request/approve handshake; content that password managers mark as sensitive is never sent.
+- Works on any shared Wi-Fi, or directly over one device’s mobile hotspot.
+- Live progress, cancel and retry, searchable history, and rich notifications on both platforms.
 
-<div align="center">
-<img src="docs/images/desktop-received.png" alt="Received files on Windows" width="820">
-</div>
+**Security**
+- Mutual TLS on every connection; each device has its own EC P-256 identity, created on first run.
+- Devices pair once by comparing a 6-digit code derived from both certificates.
+- Only paired devices can send anything. Receivers enforce safe file names, never overwrite, and check free disk space before writing.
+
+**OnSpot Desk** *(Windows, Android 10+)*
+- Your phone as a full desktop in a window, any phone app in its own resizable Windows window, or a plain mirror.
+- Mouse, touch, pen and keyboard with any layout or IME; phone audio on the PC; phone notifications as Windows toasts.
+- Drag-and-drop files and APK install, screenshots and screen recording, shared clipboard.
+- Runs over USB or Wireless debugging using Google’s `adb`. Nothing is installed on the phone and nothing touches the cloud.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Phone<br/>Android app] <-- "mDNS _onspot._tcp<br/>or UDP 45454 probe/announce" --> B[PC<br/>Windows app]
-    A -- "TCP: one connection per item<br/>int32 type + payload" --> B
-    B -- "TCP" --> A
+    subgraph Phone[Android]
+        A[OnSpot app]
+        G[Desk agent<br/>app_process, shell user]
+    end
+    subgraph PC[Windows]
+        B[OnSpot desktop]
+    end
+    A <-- "discovery: mDNS + UDP 45454" --> B
+    A <-- "mutual TLS, pinned fingerprints" --> B
+    G <-- "ODP/1 over adb: video, audio, input" --> B
 ```
 
-1. Each device advertises itself as `OnSpot_<name>` and listens for incoming TCP connections.
-2. Every file, message or clipboard update is sent over its own short TCP connection: a 4‑byte type, then the payload (Java `DataOutputStream` framing).
-3. Both apps speak exactly the same protocol, so any mix of phones and PCs can talk to each other.
+| Document                             | Contents                                                       |
+|--------------------------------------|----------------------------------------------------------------|
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Discovery, TLS identity, framing, pairing and clipboard (v2)   |
+| [docs/DESK.md](docs/DESK.md)         | OnSpot Desk architecture, the ODP/1 protocol and design notes  |
+| [SECURITY.md](SECURITY.md)           | Threat model and how to report a vulnerability                 |
+| [CHANGELOG.md](CHANGELOG.md)         | Release history                                                |
 
-The wire format is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md) if you want to write your own client.
+## Building from source
 
-## Getting started
+### Windows app · `desktop/`
 
-### Windows app
-
-Requires Node.js 18+.
+Requires Node.js 20+.
 
 ```bash
 cd desktop
-npm install
-npm start          # run in development
-npm test           # protocol and transfer tests
-npm run dist       # build the installer into desktop/dist
+npm ci
+npm start            # run in development
+npm test             # unit tests: protocol, transfer, discovery, desk session
+npm run dist         # NSIS installer → desktop/dist/OnSpot-Setup-<version>.exe
 ```
 
-When Windows asks, allow OnSpot through the firewall on **Private** networks. It needs this to be found and to receive files.
+Allow OnSpot through Windows Firewall on **Private** networks when asked; discovery and incoming
+transfers need it.
 
-### Android app
+### Android app · `android/`
 
-Requires Android Studio (Ladybug or newer) and JDK 17.
+Requires JDK 17 and the Android SDK (API 36). Android Studio Ladybug or newer works out of the box.
 
-1. Open the `android/` folder in Android Studio.
-2. Let Gradle sync, then run the `app` configuration on a phone or emulator.
+```bash
+cd android
+./gradlew assembleDebug          # debug build
+./gradlew testDebugUnitTest      # JVM unit tests (Robolectric)
+./gradlew assembleRelease        # release build (unsigned unless a keystore is configured)
+```
 
-To build a signed release, set `KEYSTORE_PATH`, `STORE_PASSWORD` and `KEY_PASSWORD` in your environment. Debug builds need none of these.
+Signed builds read the keystore from the environment (`KEYSTORE_PATH`, `KEY_ALIAS`,
+`STORE_PASSWORD`, `KEY_PASSWORD`). On Windows, [`android/scripts/build-release.ps1`](android/scripts/build-release.ps1)
+prompts for the passwords, builds, verifies the signature and prints the SHA-256.
 
-## Project layout
+## Repository layout
 
 ```
 .
-├── android/                Android app (Kotlin, Jetpack Compose)
+├── android/                 Android app (Kotlin, Jetpack Compose)
 │   └── app/src/main/java/com/beyondzero/onspot/
-│       ├── data/           discovery (NSD + UDP), transfers, settings, history
-│       ├── presentation/   Compose screens: home, files, devices, onboarding, intro
-│       └── service/        foreground service that keeps transfers alive
-├── desktop/                Windows app (Electron)
-│   ├── src/core/           protocol, discovery, transfer engine (plain Node, unit-tested)
-│   ├── src/renderer/       UI (vanilla JS + CSS, no framework)
+│       ├── data/            discovery, TLS identity, transfers, settings, notifications
+│       ├── desk/            Desk agent (synced from desktop/agent; started by the PC)
+│       ├── presentation/    Compose UI: home, chat, devices, onboarding
+│       └── service/         foreground service for background transfers
+├── desktop/                 Windows app (Electron)
+│   ├── agent/               Desk agent sources (Java) and build script
+│   ├── build/               installer script, icons, brand renderer
+│   ├── src/core/            protocol, transfer engine, discovery, adb, desk session
+│   ├── src/desk/            Desk window manager
+│   ├── src/renderer/        UI (vanilla JS and CSS, Fluent design)
 │   └── test/
-└── docs/                   protocol spec and images
+└── docs/                    protocol specs and design notes
 ```
 
-## Security
-
-OnSpot is built for networks you trust, like your home Wi‑Fi or your own hotspot. Transfers are **not encrypted**, and devices are identified by IP address. Turn on *"Only accept from my devices"* if you share the network with others. Encrypted transfers with device pairing are on the roadmap.
+`desktop/src/core` has no Electron dependency, so it runs and is tested in plain Node.
 
 ## Roadmap
 
-- [ ] Pairing with a short code, and encrypted transfers (TLS)
-- [ ] macOS and Linux builds of the desktop app
+- [x] Pairing and encrypted transfers (protocol v2)
+- [x] OnSpot Desk: phone desktop and per-app windows on Windows
 - [ ] Resume interrupted transfers
-- [ ] Share sheet target on Windows ("Send to → OnSpot")
+- [ ] “Send to → OnSpot” in the Explorer context menu
+- [ ] Code-signed Windows installer
+- [ ] macOS and Linux builds of the desktop app
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get set up, and open an issue first for larger changes.
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first, and
+open an issue before large changes, especially anything that touches the wire protocol.
 
 ## License
 

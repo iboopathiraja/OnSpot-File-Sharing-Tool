@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<title>OnSpot Desk</title>
+<link rel="stylesheet" href="desk.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true">
+  <defs>
+    <linearGradient id="spotGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" class="sg1"/><stop offset="1" class="sg2"/></linearGradient>
+    <!-- OnSpot Desk mark: a phone standing on a spot of light -->
+    <symbol id="mark" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="11" fill="url(#spotGrad)"/>
+      <rect x="8" y="4.6" width="8" height="14.8" rx="2.2" fill="none" stroke="#fff" stroke-width="1.7"/>
+      <rect x="10.6" y="16.2" width="2.8" height="1.2" rx=".6" fill="#fff"/>
+    </symbol>
+  </defs>
+</svg>
+
+<header id="titlebar">
+  <span class="tb-ident">
+    <span id="tbIconWrap" class="tb-icon"><svg class="mark"><use href="#mark"/></svg></span>
+    <span class="tb-names"><b id="tbTitle">Phone desktop</b><small id="tbSub"></small></span>
+  </span>
+  <span id="recBadge" class="rec-badge hidden"><i></i><span id="recTime">0:00</span></span>
+  <nav class="tb-tools" aria-label="Window tools">
+    <span class="tb-nav" id="tbNav">
+      <button id="tBack" data-tip="Back"><i class="fi">&#xE72B;</i></button>
+      <button id="tHome" data-tip="Home"><i class="fi">&#xE80F;</i></button>
+      <button id="tRecents" data-tip="Recent apps"><i class="fi">&#xE7C4;</i></button>
+    </span>
+    <button id="tRotate" class="hidden" data-tip="Turn the phone screen"><i class="fi">&#xE7AD;</i></button>
+    <button id="tSound" data-tip="Phone sound"><i class="fi">&#xE767;</i></button>
+    <button id="tRec" data-tip="Record (Ctrl+Shift+R)"><i class="fi">&#xE7C8;</i></button>
+    <button id="tShot" data-tip="Screenshot (Ctrl+Shift+S)"><i class="fi">&#xE722;</i></button>
+    <button id="tFull" data-tip="Full screen (F11)"><i class="fi">&#xE740;</i></button>
+    <button id="tMore" data-tip="More"><i class="fi">&#xE712;</i></button>
+  </nav>
+</header>
+
+<main id="stage">
+  <canvas id="screen"></canvas>
+  <textarea id="ime" aria-label="Keyboard input" autocomplete="off" spellcheck="false"></textarea>
+  <div id="overlay" class="show">
+    <div class="ov-card">
+      <svg class="ov-mark"><use href="#mark"/></svg>
+      <b id="ovTitle">Connecting to your phone</b>
+      <small id="ovText">Starting OnSpot Desk on the phone</small>
+      <span id="ovSpin" class="progress"><i></i></span>
+      <button id="ovClose" class="btn hidden">Close window</button>
+    </div>
+  </div>
+  <!-- Phones that draw no home screen on a PC desktop (Android 10-12): shown until an app runs. -->
+  <div id="emptyDesk">
+    <div id="deskIcons" class="desk-icons" aria-label="Desktop apps"></div>
+    <div class="desk-hint">
+      <svg class="ov-mark"><use href="#mark"/></svg>
+      <b>Your phone desktop</b>
+      <small id="emptyText">Open apps from here, Start or the taskbar. Home brings you back to this desktop; Recent apps switches between open apps.</small>
+      <button id="emptyStart" class="btn">Open Start</button>
+    </div>
+  </div>
+  <!-- Recent apps on phones without their own (Android 10-12 desktops). -->
+  <div id="switcher" class="hidden" aria-label="Open apps">
+    <div class="sw-head"><b>Open apps</b><button id="swCloseAll" class="pill"><i class="fi">&#xE711;</i>Close all</button></div>
+    <div id="swList" class="sw-list"></div>
+  </div>
+  <div id="dropHint" class="hidden"><i class="fi">&#xE896;</i><b>Drop to send to the phone</b><small>APK files are installed. Other files go to the Download folder.</small></div>
+</main>
+
+<!-- Desktop window only: the OnSpot tools strip. The phone draws its own taskbar (apps, Back,
+     Home) inside the desktop, so this holds PC-side tools; apps and navigation can be added. -->
+<footer id="taskbar" class="hidden">
+  <div id="dockbar" class="dockbar" role="toolbar" aria-label="OnSpot tools">
+    <div class="grp left">
+      <button id="bPhone" class="presence" data-tip="Phone">
+        <span id="batRing" class="ring"><span class="pv"><i class="fi">&#xE8EA;</i></span><i id="bChg" class="fi chg hidden">&#xE945;</i></span>
+        <span class="pc-text"><b id="bModel">Phone</b><small><i id="bLinkIc" class="fi">&#xE88E;</i><span id="bLink">USB</span><span id="batPct" class="pct"></span></small></span>
+      </button>
+      <span class="nav-seg apps-only">
+        <button id="bBack" data-tip="Back"><i class="fi">&#xE72B;</i></button>
+        <button id="bHome" data-tip="Home"><i class="fi">&#xE80F;</i></button>
+        <button id="bRecents" data-tip="Recent apps"><i class="fi">&#xE7C4;</i></button>
+      </span>
+    </div>
+    <span class="vsep"></span>
+    <div class="grp tools" id="tools">
+      <button id="bStart" class="dk start" data-tip="OnSpot apps: open any app in its own window (Ctrl+Shift+A)" aria-label="Apps"><svg class="mark"><use href="#mark"/></svg></button>
+      <button id="bSound" class="tl" data-tip="Phone sound"><i class="fi">&#xE767;</i></button>
+      <button id="bShot" class="tl" data-tip="Screenshot (Ctrl+Shift+S)"><i class="fi">&#xE722;</i></button>
+      <button id="bRec" class="tl" data-tip="Record (Ctrl+Shift+R)"><i class="fi">&#xE7C8;</i></button>
+      <button id="bScreen" class="tl" data-tip="Turn the phone screen off"><i class="fi">&#xE7E8;</i></button>
+      <button id="bSend" class="tl" data-tip="Send files to the phone"><i class="fi">&#xE898;</i></button>
+      <button id="bClip" class="tl" data-tip="Clipboard"><i class="fi">&#xE77F;</i></button>
+      <button id="bBell" class="tl bell" data-tip="Notifications"><i class="fi">&#xEA8F;</i><b id="bellBadge" class="badge hidden"></b></button>
+      <button id="bQuick" class="tl" data-tip="Phone quick settings"><i class="fi">&#xE713;</i></button>
+      <button id="bMirror" class="tl" data-tip="Show the phone’s own screen"><i class="fi">&#xE772;</i></button>
+      <button id="bFull" class="tl" data-tip="Full screen (F11)"><i class="fi">&#xE740;</i></button>
+    </div>
+    <span class="vsep apps-only"></span>
+    <div class="grp dock apps-only" id="dock">
+      <span id="pins" class="dk-group"></span>
+      <span id="running" class="dk-group running"></span>
+    </div>
+    <span class="vsep"></span>
+    <div class="grp right" id="tray">
+      <button id="bClock" class="tr clock apps-only" data-tip=""><b id="clockTime"></b><small id="clockDate"></small></button>
+      <button id="bBarMenu" class="tr hide" data-tip="Bar options"><i class="fi">&#xE712;</i></button>
+      <button id="bHide" class="tr hide" data-tip="Hide the bar (Ctrl+Shift+D)"><i class="fi">&#xE70D;</i></button>
+    </div>
+  </div>
+  <button id="dockHandle" class="dock-handle" aria-label="Show the OnSpot bar" data-tip="Show the OnSpot bar (Ctrl+Shift+D)"><i></i></button>
+</footer>
+
+<section id="start" class="hidden" aria-label="Start">
+  <label class="st-search"><i class="fi">&#xE721;</i><input id="stSearch" placeholder="Search apps" spellcheck="false" autocomplete="off"></label>
+  <div id="stHome" class="st-view">
+    <div class="st-head"><h2 id="stPinTitle">Pinned</h2><button id="stAllBtn" class="pill">All apps<i class="fi">&#xE76C;</i></button></div>
+    <div id="stPinned" class="st-tiles"></div>
+    <div class="st-head"><h2>Jump back in</h2></div>
+    <div id="stRecent" class="st-recent"></div>
+  </div>
+  <div id="stAll" class="st-view hidden">
+    <div class="st-head"><h2>All apps</h2><button id="stBack" class="pill"><i class="fi">&#xE76B;</i>Back</button></div>
+    <div id="stList" class="st-list"></div>
+    <div id="stLetters" class="st-letters hidden"></div>
+  </div>
+  <div id="stResults" class="st-view hidden"></div>
+  <footer class="st-foot">
+    <span class="sf-phone"><span class="sf-av"><i class="fi">&#xE8EA;</i></span><span><b id="sfModel">Phone</b><span class="sf-meta"><span id="sfBat" class="sf-bat hidden"><i></i></span><small id="sfMeta"></small></span></span></span>
+    <span class="sf-actions">
+      <button id="sfMirror" data-tip="Show the phone’s own screen"><i class="fi">&#xE772;</i></button>
+      <button id="sfSettings" data-tip="Phone settings"><i class="fi">&#xE713;</i></button>
+      <button id="sfPower" data-tip="Phone screen off"><i class="fi">&#xE7E8;</i></button>
+    </span>
+  </footer>
+</section>
+
+<div id="tip" class="tip hidden" role="tooltip"></div>
+<div id="toast" class="hidden"></div>
+<script src="h264.js"></script>
+<script src="desk.js"></script>
+</body>
+</html>

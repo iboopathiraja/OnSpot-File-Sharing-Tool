@@ -2,7 +2,8 @@
 // "Wi-Fi mode" discovery: finds every OnSpot device on the selected network
 // even when the router blocks mDNS. UDP protocol on a fixed port shared with the
 // Android app:
-//   {"app":"onspot","v":1,"t":"probe"|"announce"|"bye","id","name","avatar","port"}
+//   {"app":"onspot","v":2,"t":"probe"|"announce"|"bye","id","name","avatar","port","fp"}
+// ("fp" = TLS certificate fingerprint; absent from v1, the old unencrypted version.)
 // We probe every host of the subnet (+ broadcast); receivers answer with an
 // unicast "announce" carrying their name and TCP transfer port.
 const dgram = require('dgram');
@@ -65,7 +66,7 @@ function pickNetwork(id) {
   return all.find((n) => n.wifi && !n.virtual) || all.find((n) => !n.virtual) || all[0] || null;
 }
 
-/** Events: 'up' (peer), 'down' (peer). peer = {id, name, host, port, avatarIndex} */
+/** Events: 'up' (peer), 'down' (peer). peer = {id, name, host, port, avatarIndex, fingerprint} */
 class LanScanner extends EventEmitter {
   constructor({ bindPort = LAN_PORT, targetPort = LAN_PORT } = {}) {
     super();
@@ -82,9 +83,9 @@ class LanScanner extends EventEmitter {
   }
 
   /** `hosts` overrides subnet enumeration (used by tests). */
-  async start({ name, avatarIndex, port, network, hosts }) {
+  async start({ name, avatarIndex, port, fingerprint, network, hosts, avatarHash }) {
     this.stop();
-    this.self = { name, avatar: avatarIndex, port };
+    this.self = { name, avatar: avatarIndex, port, fp: fingerprint || undefined, ah: avatarHash || '' };
     this.scans = 0;
     if (hosts) { this.hosts = hosts; this.broadcasts = []; } else if (network) {
       const t = subnetTargets(network.ip, network.netmask);
@@ -117,7 +118,9 @@ class LanScanner extends EventEmitter {
 
   _packet(t) {
     return Buffer.from(JSON.stringify({
-      app: 'onspot', v: 1, t, id: this.id, name: this.self.name, avatar: this.self.avatar, port: this.self.port,
+      app: 'onspot', v: 2, t, id: this.id, name: this.self.name, avatar: this.self.avatar, port: this.self.port,
+      fp: this.self.fp,
+      ah: this.self.ah, // profile photo id ('' = preset picture); the phone app ignores it
     }));
   }
 
@@ -150,11 +153,15 @@ class LanScanner extends EventEmitter {
     const info = {
       id: m.id, name: String(m.name).slice(0, 60).replace(/^OnSpot_/, ''), host: rinfo.address, port,
       avatarIndex: Number.isInteger(m.avatar) ? m.avatar : 1,
+      fingerprint: typeof m.fp === 'string' ? m.fp.slice(0, 64) : null,
+      // undefined: this app can't receive photos; '': it can, but uses a preset picture.
+      avatarHash: typeof m.ah === 'string' ? (/^[0-9a-f]{16}$/.test(m.ah) ? m.ah : '') : undefined,
     };
     const prev = this.peers.get(m.id);
     this.peers.set(m.id, { info, seen: Date.now() });
     if (!prev || prev.info.host !== info.host || prev.info.port !== info.port || prev.info.name !== info.name
-      || prev.info.avatarIndex !== info.avatarIndex) this.emit('up', info);
+      || prev.info.avatarIndex !== info.avatarIndex || prev.info.fingerprint !== info.fingerprint
+      || prev.info.avatarHash !== info.avatarHash) this.emit('up', info);
     if (m.t === 'probe') this._send(this._packet('announce'), rinfo.address, rinfo.port);
   }
 

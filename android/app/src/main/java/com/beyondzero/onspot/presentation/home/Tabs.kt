@@ -106,8 +106,9 @@ private fun List<TransferRecord>.byDevice(): List<Pair<String, List<TransferReco
         .map { (name, list) -> name to list.sortedByDescending { it.timestamp } }
         .sortedByDescending { it.second.first().timestamp }
 
-// ---- HOME (send quickly) -----------------------------------------------------------------------------
+// ---- HOME (chats) -----------------------------------------------------------------------------------------
 
+/** Home is a chat list: every device you can reach (or have shared with), newest conversation first. */
 @Composable
 fun HomePage(
     viewModel: HomeViewModel,
@@ -121,87 +122,132 @@ fun HomePage(
     val network by viewModel.networkState.collectAsStateWithLifecycle()
     val mode by viewModel.connectionMode.collectAsStateWithLifecycle()
     val identity by viewModel.identity.collectAsStateWithLifecycle()
-    val haptic = LocalHapticFeedback.current
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    var target by rememberSaveable { mutableStateOf<String?>(null) }
-    var textFor by remember { mutableStateOf<Device?>(null) }
-    fun sendUris(uris: List<Uri>) {
-        val t = target
-        target = null
-        if (t != null && uris.isNotEmpty()) { haptic.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.sendFiles(uris, t) }
-    }
-    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> -> sendUris(uris) }
-    val media = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris: List<Uri> -> sendUris(uris) }
+    val selfPhoto by viewModel.selfPhoto.collectAsStateWithLifecycle()
+    val seen by viewModel.chatSeen.collectAsStateWithLifecycle()
 
     val people = remember(devices) { devices.sortedForPeople() }
     val online = people.filter { it.isConnected }
-    val offline = people.filter { !it.isConnected }
     val incoming = transfers.filter { it.isIncoming && it.isActive }
-    val counts = transfers.groupingBy { it.peerName() }.eachCount()
+    val byPeer = remember(transfers) { transfers.groupBy { it.peerName() } }
+    fun itemsOf(d: Device) = byPeer[d.name].orEmpty()
+    // Online first; within each group the most recent conversation on top, like a messaging app.
+    val chats = remember(people, byPeer) {
+        people.sortedWith(
+            compareByDescending<Device> { it.isConnected }
+                .thenByDescending { d -> byPeer[d.name]?.maxOfOrNull { it.timestamp } ?: d.lastActivity }
+        )
+    }
 
-    LazyColumn(contentPadding = pagePadding(bottomPad), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
+    LazyColumn(contentPadding = pagePadding(bottomPad), verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxSize()) {
         item(key = "status") {
-            StatusCard(
-                identity.first, identity.second, network.isReady,
-                when {
-                    !network.isReady -> "Not connected · turn on Wi‑Fi or a hotspot"
-                    online.isEmpty() -> "Ready to receive · looking for devices"
-                    else -> "Ready to receive · ${plural(online.size, "device")} nearby"
-                }
-            )
+            Box(Modifier.padding(bottom = 8.dp)) {
+                StatusCard(
+                    identity.first, identity.second, network.isReady,
+                    when {
+                        !network.isReady -> "Not connected · turn on Wi‑Fi or a hotspot"
+                        online.isEmpty() -> "Ready to receive · looking for devices"
+                        else -> "Ready to receive · ${plural(online.size, "device")} nearby"
+                    },
+                    photo = selfPhoto
+                )
+            }
         }
         if (incoming.isNotEmpty()) {
             item(key = "inTitle") { SectionTitle("Receiving now") }
-            items(incoming, key = { "in:" + it.id }) { TransferRow(it, viewModel, modifier = Modifier.animateItem()) }
+            items(incoming, key = { "in:" + it.id }) { TransferRow(it, viewModel, modifier = Modifier.animateItem().padding(bottom = 4.dp)) }
         }
-        item(key = "sendTitle") { SectionTitle("Send to") }
+        item(key = "chatTitle") { SectionTitle("Chats", Modifier.padding(bottom = 4.dp)) }
+        if (chats.isNotEmpty()) {
+            item(key = "chats") {
+                Column(Modifier.fillMaxWidth().background(cardColor(), RoundedCornerShape(24.dp)).padding(vertical = 6.dp)) {
+                    chats.forEachIndexed { i, d ->
+                        val list = itemsOf(d)
+                        val since = seen[d.name] ?: viewModel.startedAt
+                        ChatRow(d, activity[d.id], list.maxByOrNull { it.timestamp }, list.count { it.isIncoming && it.timestamp > since && it.state != TransferState.FAILED }) {
+                            if (d.isOutdated) toast("${d.name} needs the latest version of OnSpot")
+                            onOpenDevice(d.name)
+                        }
+                        if (i < chats.lastIndex) Line(start = 76.dp)
+                    }
+                }
+            }
+        }
         if (online.isEmpty()) {
             item(key = "noOne") {
-                TipsCard(
-                    listOf(
-                        "Open OnSpot on the other device",
-                        if (mode == SettingsManager.MODE_HOTSPOT) "Connect both devices to the same hotspot" else "Connect both devices to the same Wi‑Fi",
-                        "Tap refresh at the top to scan again"
+                Box(Modifier.padding(top = 8.dp)) {
+                    TipsCard(
+                        listOf(
+                            "Open OnSpot on the other device",
+                            if (mode == SettingsManager.MODE_HOTSPOT) "Connect both devices to the same hotspot" else "Connect both devices to the same Wi‑Fi",
+                            "Tap refresh at the top to scan again"
+                        )
                     )
-                )
+                }
             }
-        } else {
-            items(online, key = { "s:" + it.id }) { d ->
-                SendCard(
-                    d, activity[d.id], counts[d.name] ?: 0, Modifier.animateItem(),
-                    onOpen = { onOpenDevice(d.name) },
-                    onPhotos = { target = d.id; media.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                    onFiles = { target = d.id; files.launch(arrayOf("*/*")) },
-                    onText = { textFor = d },
-                    onClipboard = {
-                        if (clipboard.getText()?.text.isNullOrBlank()) toast("Your clipboard is empty")
-                        else { haptic.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.sendClipboardNow(d.id); toast("Clipboard sent to ${d.name}") }
-                    }
-                )
-            }
-        }
-        if (offline.isNotEmpty()) {
-            item(key = "offTitle") { SectionTitle("Seen before") }
-            items(offline, key = { "o:" + it.id }) { d -> OfflineRow(d, counts[d.name] ?: 0, Modifier.animateItem()) { onOpenDevice(d.name) } }
         }
     }
-    textFor?.let { d ->
-        TextEntryDialog(title = "Send to ${d.name}", confirm = "Send", onDismiss = { textFor = null }) { text ->
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            viewModel.sendText(text, d.id)
-            toast("Sent to ${d.name}")
+}
+
+/** One device as a chat: avatar with online dot, name and time, last message and unread count. */
+@Composable
+private fun ChatRow(d: Device, act: DeviceActivity?, last: TransferRecord?, unread: Int, onClick: () -> Unit) {
+    val busy = act?.busy == true
+    val (line, color) = when {
+        d.isConnected && d.isOutdated -> "Needs an update" to Ui.Red
+        d.pairCode != null -> "Pairing · code ${d.pairCode}" to Ui.Blue
+        d.isConnected && !d.isPaired -> "Not paired · tap to pair" to Color(0xFFC47F00)
+        busy && act?.queuedOnly == true -> "Waiting to send…" to Ui.Blue
+        busy -> "Sending · ${((act?.progress ?: 0f) * 100).toInt()}%" to Ui.Blue
+        act?.outcome == Outcome.FAILED -> "Couldn't send · tap to see why" to Ui.Red
+        last != null -> last.chatPreview() to (if (unread > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+        d.isConnected -> "Nearby · tap to start sharing" to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> "Offline" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        Modifier.fillMaxWidth().bounceClick(scaleDown = 0.98f, onClick = onClick).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        PersonDot(d, act, 46.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    d.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = if (d.isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                if (last != null) Text(
+                    shortTime(last.timestamp), style = MaterialTheme.typography.labelSmall,
+                    color = if (unread > 0) Ui.Blue else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (unread > 0) FontWeight.Bold else FontWeight.Normal
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    line, style = MaterialTheme.typography.bodySmall, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    fontWeight = if (unread > 0 || busy) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f)
+                )
+                if (unread > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (unread > 99) "99+" else "$unread", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color.White,
+                        modifier = Modifier.background(Ui.Blue, CircleShape).padding(horizontal = 7.dp, vertical = 1.dp)
+                    )
+                }
+            }
         }
     }
 }
 
 /** This phone and whether it can receive right now. No animation, just the facts. */
 @Composable
-private fun StatusCard(name: String, avatar: Int, ready: Boolean, status: String) {
+private fun StatusCard(name: String, avatar: Int, ready: Boolean, status: String, photo: String? = null) {
     Row(
         Modifier.fillMaxWidth().background(cardColor(), RoundedCornerShape(24.dp)).padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Avatar(name, avatar, 48.dp)
+        Avatar(name, avatar, 48.dp, photo = photo)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -214,70 +260,19 @@ private fun StatusCard(name: String, avatar: Int, ready: Boolean, status: String
     }
 }
 
-/** One nearby device, ready to send to: tap an action to send that kind of thing straight away. */
-@Composable
-private fun SendCard(
-    d: Device, act: DeviceActivity?, shared: Int, modifier: Modifier,
-    onOpen: () -> Unit, onPhotos: () -> Unit, onFiles: () -> Unit, onText: () -> Unit, onClipboard: () -> Unit
-) {
-    val busy = act?.busy == true
-    val (status, color) = when {
-        busy && act?.queuedOnly == true -> "Waiting to send…" to Ui.Blue
-        busy -> "Sending · ${((act?.progress ?: 0f) * 100).toInt()}%" to Ui.Blue
-        act?.outcome == Outcome.SENT -> "Sent" to Color(0xFF15803D)
-        act?.outcome == Outcome.FAILED -> "Couldn't send · tap to see why" to Ui.Red
-        else -> "Nearby · ${if (shared > 0) plural(shared, "item") + " shared" else "ready"}" to MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Column(
-        modifier.fillMaxWidth()
-            .shadow(4.dp, RoundedCornerShape(24.dp), ambientColor = Color(0x14000000), spotColor = Color(0x22000000))
-            .background(cardColor(), RoundedCornerShape(24.dp))
-            .padding(14.dp)
-    ) {
-        Row(Modifier.bounceClick(scaleDown = 0.98f, onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
-            PersonDot(d, act, 50.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(d.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(status, style = MaterialTheme.typography.bodySmall, color = color, fontWeight = if (busy) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
-            }
-            Icon(Icons.Rounded.ChevronRight, "Open", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (busy) { Spacer(Modifier.height(10.dp)); ThinProgress(act?.progress ?: 0f) }
-        Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            QuickSend(Icons.Rounded.PhotoLibrary, "Photos", 2, Modifier.weight(1f), onPhotos)
-            QuickSend(Icons.Rounded.Description, "Files", 0, Modifier.weight(1f), onFiles)
-            QuickSend(Icons.Rounded.TextFields, "Text", 3, Modifier.weight(1f), onText)
-            QuickSend(Icons.Rounded.ContentPaste, "Clipboard", 1, Modifier.weight(1f), onClipboard)
-        }
-    }
-}
-
-@Composable
-private fun QuickSend(icon: ImageVector, label: String, tint: Int, modifier: Modifier, onClick: () -> Unit) {
-    val p = pastelAt(tint)
-    Column(
-        modifier.bounceClick(scaleDown = 0.92f, onClick = onClick).background(p.bg, RoundedCornerShape(16.dp)).padding(vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Icon(icon, null, tint = p.ink, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = p.ink, maxLines = 1)
-    }
-}
-
 /** A device picture with a progress ring while busy and a green dot while online. */
 @Composable
 private fun PersonDot(d: Device, act: DeviceActivity?, size: Dp) {
     val busy = act?.busy == true
     val ring = cardColor()
     Box(Modifier.size(size + 6.dp), contentAlignment = Alignment.Center) {
-        if (busy) ProgressRing(maxOf(0.03f, act?.progress ?: 0f), Modifier.fillMaxSize(), track = MaterialTheme.colorScheme.outlineVariant)
-        Avatar(d.name, d.avatarIndex, size, Modifier.alpha(if (d.isConnected) 1f else 0.45f))
-        if (d.isConnected && !busy) {
+        ActivityRing(busy, act?.progress ?: 0f, act?.outcome, Modifier.fillMaxSize(), track = MaterialTheme.colorScheme.outlineVariant)
+        Avatar(d.name, d.avatarIndex, size, Modifier.alpha(if (d.isConnected) 1f else 0.45f), photo = d.photo)
+        val outcome = if (busy) null else act?.outcome
+        if (d.isConnected && !busy && outcome == null) {
             Box(Modifier.align(Alignment.BottomEnd).size(15.dp).background(ring, CircleShape).padding(2.5.dp).background(Ui.Green, CircleShape))
         }
+        OutcomeBadge(outcome, ring, Modifier.align(Alignment.BottomEnd))
     }
 }
 
@@ -295,219 +290,6 @@ private fun TipsCard(tips: List<String>) {
                 Text(tip, style = MaterialTheme.typography.bodyMedium)
             }
         }
-    }
-}
-
-/** A device that isn't around right now. */
-@Composable
-private fun OfflineRow(d: Device, shared: Int, modifier: Modifier, onClick: () -> Unit) {
-    Row(
-        modifier.fillMaxWidth().bounceClick(scaleDown = 0.98f, onClick = onClick).background(cardColor(), RoundedCornerShape(20.dp)).padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Avatar(d.name, d.avatarIndex, 40.dp, Modifier.alpha(0.5f))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(d.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "Offline" + (if (d.lastActivity > 0) " · last used ${dayLabel(d.lastActivity).lowercase()}" else "") + (if (shared > 0) " · ${plural(shared, "item")}" else ""),
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-        }
-        Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-// ---- DEVICE (detail) ------------------------------------------------------------------------------------
-
-private enum class Kind(val label: String) { ALL("All"), PHOTOS("Photos"), FILES("Files"), TEXT("Messages") }
-
-private fun Kind.test(t: TransferRecord) = when (this) {
-    Kind.ALL -> true
-    Kind.PHOTOS -> t.type == TransferType.FILE && isVisualName(t.fileName)
-    Kind.FILES -> t.type == TransferType.FILE && !isVisualName(t.fileName)
-    Kind.TEXT -> t.type == TransferType.TEXT
-}
-
-@Composable
-fun DevicePage(
-    viewModel: HomeViewModel,
-    key: String,
-    devices: List<Device>,
-    transfers: List<TransferRecord>,
-    myAvatar: Int,
-    bottomPad: Dp,
-    onBack: () -> Unit,
-    toast: (String) -> Unit
-) {
-    val haptic = LocalHapticFeedback.current
-    val device = devices.byPeer(key)
-    val online = device?.isConnected == true
-    val all = remember(transfers, key, device?.id) {
-        transfers.filter { it.peerName() == key || (device != null && it.deviceId == device.id) }.sortedByDescending { it.timestamp }
-    }
-    var kind by rememberSaveable { mutableStateOf(Kind.ALL) }
-    var dir by rememberSaveable { mutableStateOf(0) } // 0 everything, 1 received, 2 sent
-    var showText by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    val inDir = all.filter { dir == 0 || (dir == 1) == it.isIncoming }
-    val shown = inDir.filter { kind.test(it) }
-    fun sent() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-        if (uris.isNotEmpty() && device != null) { sent(); viewModel.sendFiles(uris, device.id) }
-    }
-    val media = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris: List<Uri> ->
-        if (uris.isNotEmpty() && device != null) { sent(); viewModel.sendFiles(uris, device.id) }
-    }
-
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 20.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-            Spacer(Modifier.weight(1f))
-            Box {
-                CircleButton(Icons.Rounded.MoreHoriz, "More") { menu = true }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(18.dp), containerColor = cardColor()) {
-                    DropdownMenuItem(
-                        text = { Text("Send text") }, leadingIcon = { Icon(Icons.Rounded.TextFields, null) }, enabled = online,
-                        onClick = { menu = false; showText = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Send clipboard") }, leadingIcon = { Icon(Icons.Rounded.ContentPaste, null) }, enabled = online,
-                        onClick = { menu = false; device?.let { sent(); viewModel.sendClipboardNow(it.id) } }
-                    )
-                    if (device != null) {
-                        DropdownMenuItem(
-                            text = { Text(if (device.clipboard == ClipboardState.OFF) "Turn on clipboard sync" else "Turn off clipboard sync") },
-                            leadingIcon = { Icon(Icons.Rounded.SyncAlt, null) },
-                            enabled = online || device.clipboard != ClipboardState.OFF,
-                            onClick = { menu = false; viewModel.toggleClipboardShare(device.id) }
-                        )
-                    }
-                }
-            }
-        }
-        LazyColumn(contentPadding = pagePadding(bottomPad), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
-            item(key = "hero") {
-                Column(Modifier.fillMaxWidth().background(cardColor(), RoundedCornerShape(24.dp)).padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(key, device?.avatarIndex ?: 1, 56.dp, Modifier.alpha(if (online) 1f else 0.5f))
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(key, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).background(if (online) Ui.Green else MaterialTheme.colorScheme.outlineVariant, CircleShape))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    if (online) "Nearby now" else "Offline", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        BluePill("Send files", Modifier.weight(1f), icon = Icons.Rounded.UploadFile, enabled = online) { files.launch(arrayOf("*/*")) }
-                        GhostPill("Photos", Icons.Rounded.PhotoLibrary, enabled = online) {
-                            media.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                        }
-                    }
-                }
-            }
-            item(key = "dir") {
-                Row(Modifier.fillMaxWidth().background(cardColor(), CircleShape).padding(4.dp)) {
-                    SegTab("All", all.size, dir == 0, Modifier.weight(1f)) { dir = 0 }
-                    SegTab("Received", all.count { it.isIncoming }, dir == 1, Modifier.weight(1f)) { dir = 1 }
-                    SegTab("Sent", all.count { !it.isIncoming }, dir == 2, Modifier.weight(1f)) { dir = 2 }
-                }
-            }
-            item(key = "kinds") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(Kind.entries.toList()) { k ->
-                        val n = inDir.count { k.test(it) }
-                        if (k == Kind.ALL || n > 0) {
-                            val icon = when (k) { Kind.PHOTOS -> Icons.Rounded.PhotoLibrary; Kind.FILES -> Icons.Rounded.Description; Kind.TEXT -> Icons.Rounded.TextFields; else -> null }
-                            FilterPill(k.label, kind == k, n, icon = icon) { kind = k }
-                        }
-                    }
-                }
-            }
-            if (!online) {
-                item(key = "offline") {
-                    val p = pastelAt(1)
-                    Row(Modifier.fillMaxWidth().background(p.bg, RoundedCornerShape(20.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.WifiOff, null, tint = p.ink)
-                        Spacer(Modifier.width(10.dp))
-                        Text("$key is offline. Open OnSpot on it to send again.", style = MaterialTheme.typography.bodySmall, color = p.ink)
-                    }
-                }
-            }
-            if (device != null && device.clipboard != ClipboardState.OFF) {
-                item(key = "clip") {
-                    val p = pastelAt(4)
-                    Row(Modifier.fillMaxWidth().background(p.bg, RoundedCornerShape(20.dp)).padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.SyncAlt, null, tint = p.ink)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            if (device.clipboard == ClipboardState.ON) "Clipboard sync is on" else "Waiting for ${device.name} to allow clipboard sync…",
-                            style = MaterialTheme.typography.bodySmall, color = p.ink, modifier = Modifier.weight(1f)
-                        )
-                        Switch(checked = true, onCheckedChange = { viewModel.toggleClipboardShare(device.id) }, colors = SwitchDefaults.colors(checkedTrackColor = Ui.Blue))
-                    }
-                }
-            }
-            if (shown.isEmpty()) {
-                item(key = "none") { EmptyNote(Icons.Rounded.UploadFile, "Nothing here yet", "Files and messages you share with $key show up here, sorted newest first.") }
-            } else {
-                items(shown.take(60).chunked(2), key = { row -> "g:" + row.first().id }) { row ->
-                    PrintRow(row, viewModel, devices, Modifier.animateItem())
-                }
-            }
-        }
-    }
-    if (showText) {
-        TextEntryDialog(title = "Send to $key", confirm = "Send", onDismiss = { showText = false }) { text ->
-            device?.let { sent(); viewModel.sendText(text, it.id); toast("Sent to $key") }
-        }
-    }
-}
-
-/** Two tiles side by side. */
-@Composable
-private fun PrintRow(row: List<TransferRecord>, viewModel: HomeViewModel, devices: List<Device>, modifier: Modifier = Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        row.forEachIndexed { i, t -> PrintTile(t, viewModel, devices, Modifier.weight(1f)) }
-        if (row.size == 1) Spacer(Modifier.weight(1f))
-    }
-}
-
-@Composable
-private fun PrintTile(t: TransferRecord, viewModel: HomeViewModel, devices: List<Device>, modifier: Modifier) {
-    val isText = t.type == TransferType.TEXT
-    Column(
-        modifier
-            .bounceClick(onLongClick = { if (!t.isActive) viewModel.shareTransfer(t.id) }) {
-                if (isText) t.textContent?.let(viewModel::copyText) else if (t.state == TransferState.COMPLETED) viewModel.openTransfer(t.id)
-            }
-            .background(cardColor(), RoundedCornerShape(18.dp))
-            .padding(6.dp)
-    ) {
-        MediaBox(t, Modifier.fillMaxWidth().height(132.dp).clip(RoundedCornerShape(12.dp)))
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                if (t.isIncoming) Icons.Rounded.ArrowDownward else Icons.Rounded.ArrowUpward, if (t.isIncoming) "Received" else "Sent",
-                tint = if (t.isIncoming) Ui.Green else Ui.Blue, modifier = Modifier.size(14.dp)
-            )
-            Spacer(Modifier.width(4.dp))
-            Column(Modifier.weight(1f)) {
-                Text(if (isText) "Message" else t.fileName, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    "${if (isText) formatTime(t.timestamp) else formatSize(t.sizeInBytes)} · ${dayLabel(t.timestamp)}",
-                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-        if (t.isActive && !isText) { Spacer(Modifier.height(6.dp)); ThinProgress(t.progress) }
     }
 }
 
@@ -556,7 +338,7 @@ private fun DeviceFolder(name: String, device: Device?, list: List<TransferRecor
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(48.dp)) {
-                Avatar(name, device?.avatarIndex ?: 1, 46.dp)
+                Avatar(name, device?.avatarIndex ?: 1, 46.dp, photo = device?.photo)
                 if (online) Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(ring, CircleShape).padding(2.5.dp).background(Ui.Green, CircleShape))
             }
             Spacer(Modifier.width(12.dp))
@@ -619,8 +401,9 @@ fun DevicesPage(
     toast: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val nearbyOnly by viewModel.receiveNearbyOnly.collectAsStateWithLifecycle()
+    val paired by viewModel.paired.collectAsStateWithLifecycle()
     val identity by viewModel.identity.collectAsStateWithLifecycle()
+    val selfPhoto by viewModel.selfPhoto.collectAsStateWithLifecycle()
     val network by viewModel.networkState.collectAsStateWithLifecycle()
     val mode by viewModel.connectionMode.collectAsStateWithLifecycle()
     val activity by viewModel.activity.collectAsStateWithLifecycle()
@@ -645,7 +428,7 @@ fun DevicesPage(
                     Modifier.fillMaxWidth().bounceClick(scaleDown = 0.98f, onClick = onSettings).padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Avatar(identity.first, identity.second, 56.dp)
+                    Avatar(identity.first, identity.second, 56.dp, photo = selfPhoto)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(identity.first, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -689,7 +472,13 @@ fun DevicesPage(
                         DeviceLine(
                             d, activity[d.id], shared[d.name].orEmpty(),
                             onOpen = { onOpenDevice(d.name) },
-                            onSend = { target = d.id; files.launch(arrayOf("*/*")) }
+                            onSend = {
+                                when {
+                                    d.isOutdated -> toast("${d.name} needs the latest version of OnSpot")
+                                    !d.isPaired -> viewModel.pair(d.id)
+                                    else -> { target = d.id; files.launch(arrayOf("*/*")) }
+                                }
+                            }
                         )
                     }
                 }
@@ -712,11 +501,12 @@ fun DevicesPage(
         item(key = "rx") {
             Group {
                 GroupRow(
-                    Icons.Rounded.Shield, "Only from my devices",
-                    if (nearbyOnly) "Devices not listed here can't send to you" else "Anyone on the network can send to you",
-                    onClick = { viewModel.setReceiveNearbyOnly(!nearbyOnly) }
+                    Icons.Rounded.Shield, "Paired devices only",
+                    if (paired.isEmpty()) "Encrypted. Pair with a device to start sharing"
+                    else "Encrypted. ${plural(paired.size, "paired device")} can send to you",
+                    onClick = { }
                 ) {
-                    Switch(checked = nearbyOnly, onCheckedChange = { viewModel.setReceiveNearbyOnly(it) }, colors = SwitchDefaults.colors(checkedTrackColor = Ui.Blue))
+                    Text("${paired.size}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = Ui.Blue)
                 }
                 Line(start = 66.dp)
                 GroupRow(
@@ -766,6 +556,9 @@ private fun DeviceLine(d: Device, act: DeviceActivity?, shared: List<TransferRec
     val (status, color) = when {
         busy -> "Sending · ${((act?.progress ?: 0f) * 100).toInt()}%" to Ui.Blue
         act?.outcome == Outcome.FAILED -> "Couldn't send · tap to see why" to Ui.Red
+        d.isOutdated -> "Needs the latest OnSpot" to Ui.Red
+        d.isConnected && d.pairCode != null -> "Pairing · code ${d.pairCode}" to Ui.Blue
+        d.isConnected && !d.isPaired -> "Not paired · tap send to pair" to MaterialTheme.colorScheme.onSurfaceVariant
         d.clipboard == ClipboardState.ON -> "Clipboard sync on" + (if (shared.isNotEmpty()) " · ${plural(shared.size, "item")}" else "") to Color(0xFF15803D)
         d.clipboard == ClipboardState.PENDING -> "Waiting to allow clipboard sync" to MaterialTheme.colorScheme.onSurfaceVariant
         shared.isNotEmpty() -> "${plural(shared.size, "item")} shared · ${dayLabel(last).lowercase()}" to MaterialTheme.colorScheme.onSurfaceVariant
@@ -980,7 +773,10 @@ private fun BatchCard(members: List<TransferRecord>, viewModel: HomeViewModel) {
                     color = if (active.isEmpty() && failed > 0) Ui.Red else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
-                if (active.isNotEmpty()) { Spacer(Modifier.height(6.dp)); ThinProgress(progress) }
+                TransferProgress(
+                    when { active.isNotEmpty() -> TransferState.TRANSFERRING; failed > 0 -> TransferState.FAILED; else -> TransferState.COMPLETED },
+                    progress
+                )
             }
             if (active.isNotEmpty()) SmallAction(Icons.Rounded.Close, "Cancel all") { active.forEach { viewModel.cancelTransfer(it.id) } }
             else if (failed > 0 && !first.isIncoming) {

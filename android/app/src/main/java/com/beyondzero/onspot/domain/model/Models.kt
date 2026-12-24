@@ -10,13 +10,31 @@ data class Device(
     val isConnected: Boolean,
     val avatarIndex: Int = 1,
     val clipboard: ClipboardState = ClipboardState.OFF,
-    val lastActivity: Long = 0L
+    val lastActivity: Long = 0L,
+    /** TLS certificate fingerprint it announced; null = old unencrypted version (protocol 1). */
+    val fingerprint: String? = null,
+    val pair: PairState = PairState.NONE,
+    /** Code to compare with the other screen while [pair] is PENDING. */
+    val pairCode: String? = null,
+    /** Id of its profile photo (see ProfilePhotos), when we hold it; null = preset picture. */
+    val photo: String? = null
 ) {
     /** True once both sides agreed to sync clipboards. */
     val shareClipboard: Boolean get() = clipboard == ClipboardState.ON
+    val isPaired: Boolean get() = pair == PairState.PAIRED
+    /** Seen on the network but announcing no security key: it needs to update OnSpot. */
+    val isOutdated: Boolean get() = isConnected && fingerprint == null
 }
 
 enum class ClipboardState { OFF, PENDING, ON }
+
+enum class PairState { NONE, PENDING, PAIRED }
+
+/** Someone asked to pair with this phone; both screens show [code]. */
+data class PairRequest(val fingerprint: String, val name: String, val host: String, val code: String)
+
+/** A pairing request this phone sent, waiting for the other device to accept. */
+data class OutgoingPair(val fingerprint: String, val name: String, val code: String)
 
 data class TransferRecord(
     val id: String,
@@ -52,7 +70,15 @@ enum class TransferType {
     TEXT,
     CLIPBOARD,
     CLIPBOARD_REQUEST,
-    CLIPBOARD_RESPONSE
+    CLIPBOARD_RESPONSE,
+    /** Text: the sender's device name. */
+    PAIR_REQUEST,
+    /** Text: "true" or "false". */
+    PAIR_RESPONSE,
+    /** The sender forgot us. */
+    UNPAIR,
+    /** Profile photo: writeUTF(id) + int64 size + JPEG bytes. Only sent to apps that announce "ah". */
+    AVATAR
 }
 
 enum class TransferState {

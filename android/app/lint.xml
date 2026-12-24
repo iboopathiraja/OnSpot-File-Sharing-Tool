@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!--
+        The desk/ package is the OnSpot Desk agent. It is not run by the app: the PC starts it
+        with app_process as the adb shell user, where these hidden APIs are permitted. The APK
+        only carries it so the PC does not have to push it. Sources live in desktop/agent.
+    -->
+    <issue id="BlockedPrivateApi">
+        <ignore path="src/main/java/com/beyondzero/onspot/desk/**" />
+    </issue>
+    <issue id="DiscouragedPrivateApi">
+        <ignore path="src/main/java/com/beyondzero/onspot/desk/**" />
+    </issue>
+    <issue id="PrivateApi">
+        <ignore path="src/main/java/com/beyondzero/onspot/desk/**" />
+    </issue>
+</lint>

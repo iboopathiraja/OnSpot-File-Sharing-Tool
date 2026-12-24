@@ -7,7 +7,7 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 // Files that run code when opened. Received ones get an extra confirmation before "Open".
 const DANGEROUS = /\.(exe|msi|msix|msp|com|scr|pif|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|cpl|lnk|reg|jar|appx|appxbundle|application|gadget|inf|scf|url|dll|sys|iso|img|vhd|vhdx)$/i;
 
-const MAX_EXPANDED_FILES = 2000;
+const MAX_EXPANDED_FILES = 10000;
 const FREE_SPACE_MARGIN = 256 * 1024 * 1024; // keep at least this much free after a receive
 
 /** Make a remote-supplied file name safe to use on this filesystem. */

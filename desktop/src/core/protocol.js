@@ -1,5 +1,7 @@
 'use strict';
-// Wire protocol shared with the Android app (java.io.DataOutputStream framing).
+// Wire protocol shared with the Android app (java.io.DataOutputStream framing), version 2.
+// Every connection is TLS (1.2+) with a self-signed certificate on BOTH sides (see identity.js);
+// peers are recognised by certificate fingerprint. Inside the TLS stream:
 //   int32 BE  type ordinal
 //   FILE      : UTF name, int64 BE size, <size> raw bytes
 //   others    : UTF text
@@ -11,7 +13,24 @@ const TransferType = Object.freeze({
   CLIPBOARD: 2,
   CLIPBOARD_REQUEST: 3,
   CLIPBOARD_RESPONSE: 4,
+  PAIR_REQUEST: 5, // UTF: sender's device name
+  PAIR_RESPONSE: 6, // UTF: "true" | "false"
+  UNPAIR: 7, // UTF: anything; the sender forgot us
+  // Desktop extension: a device's profile photo. UTF id, int64 size, <size> JPEG bytes.
+  // Only sent to devices that announce "ah" in discovery, so older apps never receive it (the
+  // Android app also skips unknown types safely).
+  AVATAR: 8,
 });
+
+/** Profile photo id: first 16 hex chars of SHA-256 of the JPEG. */
+const isAvatarHash = (s) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
+const MAX_AVATAR_BYTES = 256 * 1024;
+
+/** Message kinds by type ordinal (FILE is handled separately). */
+const KINDS = ['file', 'text', 'clipboard', 'clipboard-request', 'clipboard-response', 'pair-request', 'pair-response', 'unpair'];
+
+/** Announced in discovery ("v"); devices without it are the old, unencrypted version. */
+const PROTOCOL_VERSION = 2;
 
 const SERVICE_TYPE = 'onspot'; // _onspot._tcp
 const SERVICE_PREFIX = 'OnSpot_';
@@ -113,7 +132,7 @@ class ByteReader {
 }
 
 module.exports = {
-  TransferType, SERVICE_TYPE, SERVICE_PREFIX, MAX_UTF_BYTES,
+  TransferType, KINDS, PROTOCOL_VERSION, isAvatarHash, MAX_AVATAR_BYTES, SERVICE_TYPE, SERVICE_PREFIX, MAX_UTF_BYTES,
   encodeModifiedUtf8, decodeModifiedUtf8, utfByteLength,
   writeUTF, writeInt, writeLong, ByteReader,
 };

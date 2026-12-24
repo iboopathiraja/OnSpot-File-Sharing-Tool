@@ -34,13 +34,22 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import com.beyondzero.onspot.data.security.Identity
+import com.beyondzero.onspot.data.security.KeyMismatchException
 
 /**
- * The TCP side of OnSpot. Wire format (shared with the desktop app, do not change):
- * int32 type ordinal, then for FILE: writeUTF(name) + int64 size + raw bytes; for every other
- * type: writeUTF(text).
+ * The network side of OnSpot, protocol version 2 (shared with the laptop app, do not change):
+ * one TLS (1.2+) connection per message, both sides presenting their self-signed certificate.
+ * Inside TLS: int32 type ordinal, then for FILE: writeUTF(name) + int64 size + raw bytes; for
+ * every other type: writeUTF(text).
  */
 class TransferManager(private val context: Context) {
+    private val identity = Identity.get(context)
+    val fingerprint: String get() = identity.fingerprint
+
     companion object {
         private const val TAG = "TransferManager"
         // Matches the desktop app: long enough for a slow Wi-Fi handshake, short enough to fail fast.
@@ -69,14 +78,19 @@ class TransferManager(private val context: Context) {
 
     /** Callbacks from the receiving side. Called on background threads. */
     interface Listener {
-        /** Return false to refuse a connection from [host] (e.g. not a Nearby device). */
-        fun shouldAccept(host: String): Boolean
-        fun onIncomingStarted(id: String, host: String, fileName: String, size: Long)
+        /**
+         * Whether a message of [type] from the device holding certificate [fp] is allowed.
+         * Returns null to accept, or the reason it is refused.
+         */
+        fun refuseReason(fp: String, type: TransferType): String?
+        fun onIncomingStarted(id: String, host: String, fp: String, fileName: String, size: Long)
         fun onIncomingProgress(id: String, bytes: Long, size: Long)
         fun onIncomingCompleted(id: String, localUri: String?)
         fun onIncomingFailed(id: String, reason: String, cancelled: Boolean)
-        fun onIncomingRejected(host: String, fileName: String, reason: String)
-        fun onText(host: String, type: TransferType, text: String)
+        fun onIncomingRejected(host: String, fp: String, fileName: String, reason: String)
+        fun onText(host: String, fp: String, type: TransferType, text: String)
+        /** A paired device sent its profile photo ([id] = what it claims; not yet checked). */
+        fun onAvatar(host: String, fp: String, id: String, data: ByteArray) {}
     }
 
     private var serverSocket: ServerSocket? = null
@@ -103,7 +117,13 @@ class TransferManager(private val context: Context) {
         isListening = true
         // Bound on its own thread: socket work on the main thread trips StrictMode.
         Thread({
-            val server = try { ServerSocket(0) } catch (e: Exception) {
+            val server = try {
+                (identity.serverContext.serverSocketFactory.createServerSocket(0) as SSLServerSocket).apply {
+                    // Both sides present a certificate; peers are recognised by its fingerprint.
+                    needClientAuth = true
+                    enabledProtocols = supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+                }
+            } catch (e: Exception) {
                 Log.e(TAG, "Could not open the receiving port", e)
                 isListening = false
                 return@Thread
@@ -132,9 +152,13 @@ class TransferManager(private val context: Context) {
     }
 
     private fun handleIncoming(socket: Socket, listener: Listener) {
-        val host = socket.inetAddress?.hostAddress ?: "Unknown"
+        val host = (socket.inetAddress?.hostAddress ?: "Unknown").substringBefore('%')
         try {
             socket.soTimeout = IDLE_TIMEOUT_MS
+            val ssl = socket as SSLSocket
+            ssl.startHandshake() // old unencrypted versions and port scanners fail here
+            val cert = ssl.session.peerCertificates.firstOrNull() ?: return
+            val fp = Identity.fingerprintOf(cert.encoded)
             val input = DataInputStream(BufferedInputStream(socket.getInputStream(), BUFFER))
             val typeInt = input.readInt()
             val type = TransferType.entries.getOrNull(typeInt)
@@ -143,17 +167,20 @@ class TransferManager(private val context: Context) {
                 return
             }
             if (type == TransferType.FILE) {
-                receiveFile(socket, input, host, listener)
+                receiveFile(socket, input, host, fp, listener)
+            } else if (type == TransferType.AVATAR) {
+                val id = input.readUTF()
+                val size = input.readLong()
+                if (size <= 0 || size > com.beyondzero.onspot.data.profile.ProfilePhotos.MAX_BYTES) return
+                if (listener.refuseReason(fp, type) != null) return // photos only from paired devices
+                val data = ByteArray(size.toInt())
+                input.readFully(data)
+                listener.onAvatar(host, fp, id, data)
             } else {
                 val text = input.readUTF()
-                // Clipboard handshakes come from devices we have not "accepted" yet by design;
-                // ordinary messages and clipboard content follow the accept policy.
-                val gated = type == TransferType.TEXT || type == TransferType.CLIPBOARD
-                if (gated && !listener.shouldAccept(host)) {
-                    listener.onIncomingRejected(host, "Message", "Not a Nearby device")
-                } else {
-                    listener.onText(host, type, text)
-                }
+                val refused = listener.refuseReason(fp, type)
+                if (refused == null) listener.onText(host, fp, type, text)
+                else if (type == TransferType.TEXT) listener.onIncomingRejected(host, fp, "Message", refused)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Incoming connection from $host failed: ${e.message}")
@@ -162,20 +189,20 @@ class TransferManager(private val context: Context) {
         }
     }
 
-    private fun receiveFile(socket: Socket, input: DataInputStream, host: String, listener: Listener) {
+    private fun receiveFile(socket: Socket, input: DataInputStream, host: String, fp: String, listener: Listener) {
         val fileName = sanitizeFileName(input.readUTF())
         val fileSize = input.readLong()
         if (fileSize < 0) {
-            listener.onIncomingRejected(host, fileName, "Invalid file size")
+            listener.onIncomingRejected(host, fp, fileName, "Invalid file size")
             return
         }
-        if (!listener.shouldAccept(host)) {
-            listener.onIncomingRejected(host, fileName, "Not a Nearby device")
+        listener.refuseReason(fp, TransferType.FILE)?.let {
+            listener.onIncomingRejected(host, fp, fileName, it)
             return
         }
         val free = freeSpace()
         if (free in 0 until fileSize + FREE_SPACE_MARGIN) {
-            listener.onIncomingRejected(host, fileName, "Not enough storage space")
+            listener.onIncomingRejected(host, fp, fileName, "Not enough storage space")
             return
         }
 
@@ -183,10 +210,10 @@ class TransferManager(private val context: Context) {
         incomingSockets[id] = socket
         val target = try { createTarget(fileName) } catch (e: Exception) {
             incomingSockets.remove(id)
-            listener.onIncomingRejected(host, fileName, "Could not save the file")
+            listener.onIncomingRejected(host, fp, fileName, "Could not save the file")
             return
         }
-        listener.onIncomingStarted(id, host, target.displayName, fileSize)
+        listener.onIncomingStarted(id, host, fp, target.displayName, fileSize)
         var success = false
         try {
             BufferedOutputStream(target.stream, BUFFER).use { out ->
@@ -313,7 +340,43 @@ class TransferManager(private val context: Context) {
      * Streams one file to a peer. Throws on any failure so the caller can mark it failed and
      * retry. Cancelling the calling coroutine closes the socket immediately.
      */
-    suspend fun sendFile(uri: Uri, host: InetAddress, port: Int, tag: String, onProgress: (Long, Long) -> Unit) = withContext(Dispatchers.IO) {
+    /**
+     * Opens a TLS connection and checks, during the handshake, that the other end holds the
+     * certificate [expectFp] (announced in discovery / paired with). Nothing is sent before that.
+     * [register] sees the raw socket first so a Cancel can close it even mid-connect.
+     */
+    private fun connect(host: InetAddress, port: Int, expectFp: String, register: (Socket) -> Unit = {}): SSLSocket {
+        val raw = Socket()
+        register(raw)
+        try {
+            raw.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            raw.soTimeout = CONNECT_TIMEOUT_MS
+            val ssl = identity.clientContext(expectFp).socketFactory
+                .createSocket(raw, host.hostAddress, port, true) as SSLSocket
+            ssl.enabledProtocols = ssl.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+            try {
+                ssl.startHandshake()
+            } catch (e: SSLHandshakeException) {
+                var c: Throwable? = e
+                while (c != null) { if (c is KeyMismatchException) throw KeyMismatchException(); c = c.cause }
+                throw IOException("Secure connection failed. Is OnSpot up to date on both devices?", e)
+            }
+            ssl.soTimeout = IDLE_TIMEOUT_MS
+            register(ssl)
+            return ssl
+        } catch (e: Exception) {
+            try { raw.close() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    /** After our last byte: wait until the receiver closes, so we know everything landed. */
+    private fun awaitPeerClose(socket: Socket) {
+        try { socket.getInputStream().read() } catch (_: Exception) {}
+    }
+
+    /** [fp] is the certificate fingerprint the receiver must present. */
+    suspend fun sendFile(uri: Uri, host: InetAddress, port: Int, fp: String, tag: String, onProgress: (Long, Long) -> Unit) = withContext(Dispatchers.IO) {
         val name = sanitizeFileName(getFileName(uri) ?: "file")
         var size = getFileSize(uri)
         var temp: File? = null
@@ -324,11 +387,10 @@ class TransferManager(private val context: Context) {
             openInput(uri).use { inp -> FileOutputStream(temp).use { inp.copyTo(it, BUFFER) } }
             size = temp.length()
         }
-        val socket = Socket()
-        outgoingSockets[tag] = socket
+        var socket: Socket? = null
         try {
-            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            socket.soTimeout = IDLE_TIMEOUT_MS
+            socket = connect(host, port, fp) { outgoingSockets[tag] = it }
+            currentCoroutineContext().ensureActive()
             val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), BUFFER))
             out.writeInt(TransferType.FILE.ordinal)
             out.writeUTF(name)
@@ -352,25 +414,37 @@ class TransferManager(private val context: Context) {
                 }
             }
             out.flush()
-            socket.shutdownOutput()
-            // Wait for the receiver to close its side so we know every byte landed.
-            try { socket.getInputStream().read() } catch (_: Exception) {}
+            // The receiver closes the connection once it has the whole file.
+            awaitPeerClose(socket)
             onProgress(size, size)
         } finally {
             outgoingSockets.remove(tag)
-            try { socket.close() } catch (_: Exception) {}
+            try { socket?.close() } catch (_: Exception) {}
             temp?.delete()
         }
     }
 
-    suspend fun sendText(text: String, host: InetAddress, port: Int, type: TransferType = TransferType.TEXT) = withContext(Dispatchers.IO) {
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            socket.soTimeout = IDLE_TIMEOUT_MS
-            val out = DataOutputStream(socket.getOutputStream())
+    /** [fp] is the certificate fingerprint the receiver must present. Text is limited to 65,535 bytes. */
+    /** Sends this phone's profile photo (JPEG bytes with [id]) to the device holding key [fp]. */
+    suspend fun sendAvatar(id: String, data: ByteArray, host: InetAddress, port: Int, fp: String) = withContext(Dispatchers.IO) {
+        connect(host, port, fp).use { socket ->
+            val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), BUFFER))
+            out.writeInt(TransferType.AVATAR.ordinal)
+            out.writeUTF(id)
+            out.writeLong(data.size.toLong())
+            out.write(data)
+            out.flush()
+            awaitPeerClose(socket)
+        }
+    }
+
+    suspend fun sendText(text: String, host: InetAddress, port: Int, fp: String, type: TransferType = TransferType.TEXT) = withContext(Dispatchers.IO) {
+        connect(host, port, fp).use { socket ->
+            val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
             out.writeInt(type.ordinal)
             out.writeUTF(text)
             out.flush()
+            awaitPeerClose(socket)
         }
     }
 

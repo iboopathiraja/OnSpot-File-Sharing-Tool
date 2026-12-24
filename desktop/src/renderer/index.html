@@ -34,9 +34,11 @@
         <button class="nav-item sel" data-page="home"><i class="fi">&#xE80F;</i><span>Home</span></button>
         <button class="nav-item" data-page="received"><i class="fi">&#xE896;</i><span>Received</span><b id="recvBadge" class="nav-badge hidden"></b></button>
         <button class="nav-item" data-page="activity"><i class="fi">&#xE81C;</i><span>Activity</span></button>
+        <button class="nav-item" data-page="clipboard"><i class="fi">&#xE77F;</i><span>Clipboard</span><i id="clipNavDot" class="clip-nav-dot hidden"></i></button>
+        <button class="nav-item" data-page="phone"><i class="fi">&#xE8EA;</i><span>Phone desktop</span><i id="phoneNavDot" class="clip-nav-dot hidden"></i></button>
       </nav>
 
-      <div class="side-head"><span>Nearby</span><button id="refreshBtn" class="icon-btn" title="Scan again (F5)" aria-label="Scan again"><i class="fi">&#xE72C;</i></button></div>
+      <div class="side-head"><span>Chats</span><button id="refreshBtn" class="icon-btn" title="Scan again (F5)" aria-label="Scan again"><i class="fi">&#xE72C;</i></button></div>
       <div id="sideDevices" class="side-devices"></div>
       <div id="sideNoDevices" class="side-empty hidden"><span class="spinner"></span>Looking for devices…</div>
 
@@ -77,39 +79,42 @@
         </div>
       </section>
 
-      <!-- DEVICE -->
-      <section id="page-device" class="page hidden">
-        <div class="device-hero">
-          <div id="devStack" class="polaroid-stack"></div>
-          <div class="device-info">
-            <h2 id="devName"></h2>
-            <p id="devMeta"></p>
-            <div class="dev-buttons">
-              <button id="devSendBtn" class="btn primary lg"><i class="fi">&#xE8E5;</i>Send files</button>
-              <button id="devMoreBtn" class="btn lg"><i class="fi">&#xE8B7;</i>Send a folder</button>
-            </div>
+      <!-- DEVICE (a chat with one device) -->
+      <section id="page-device" class="page chat hidden">
+        <header class="chat-head">
+          <button id="chatBack" class="icon-btn" title="Back (Esc)" aria-label="Back"><i class="fi">&#xE72B;</i></button>
+          <span class="ch-av"><img id="chatAvatar" alt=""><i id="chatDot"></i></span>
+          <div class="ch-text"><h1 id="devName"></h1><small id="devMeta"></small></div>
+          <label class="ch-sync" title="Clipboard sync: copy on one device, paste on the other">
+            <i class="fi">&#xE895;</i><span id="clipSyncSub">Clipboard sync</span>
+            <input type="checkbox" id="clipSyncToggle"><span class="switch"><i></i></span>
+          </label>
+          <button id="devMoreBtn" class="icon-btn" title="More" aria-label="More"><i class="fi">&#xE712;</i></button>
+        </header>
+        <div id="chatScroll" class="chat-scroll">
+          <div class="chat-intro">
+            <div id="devStack" class="polaroid-stack"></div>
+            <b id="chatIntroTitle"></b>
+            <small id="chatIntroSub"></small>
           </div>
+          <div id="devItems" class="thread"></div>
         </div>
         <div id="devBanner" class="banner hidden">
           <i class="fi">&#xE7BA;</i>
           <span id="devBannerText"></span><button id="devBannerBtn" class="btn sm hidden"></button>
         </div>
-        <div class="tile-row">
-          <button id="devTextBtn" class="soft-tile t-lav"><span class="st-ic"><i class="fi">&#xE8D2;</i></span><b>Send text</b><small>A message or a link</small></button>
-          <button id="devClipBtn" class="soft-tile t-pink"><span class="st-ic"><i class="fi">&#xE77F;</i></span><b>Send clipboard</b><small>Whatever you copied</small></button>
-          <label class="soft-tile t-mint toggle-tile">
-            <span class="st-ic"><i class="fi">&#xE895;</i></span>
-            <b>Clipboard sync</b><small id="clipSyncSub">Copy here, paste there</small>
-            <input type="checkbox" id="clipSyncToggle"><span class="switch"><i></i></span>
-          </label>
+        <div class="composer">
+          <!-- kept for keyboard shortcuts and the + menu; not shown -->
+          <button id="devSendBtn" class="hidden" tabindex="-1">Files</button>
+          <button id="devFolderBtn" class="hidden" tabindex="-1">Folder</button>
+          <button id="devClipBtn" class="hidden" tabindex="-1">Clipboard</button>
+          <div id="attachTray" class="attach-tray hidden" aria-label="Attachments"></div>
+          <div class="compose-field">
+            <button id="devPlusBtn" class="cf-btn" title="Attach files, a folder or what you copied" aria-label="Attach"><i class="fi">&#xE710;</i></button>
+            <textarea id="devTextInput" rows="1" placeholder="Message"></textarea>
+            <button id="devTextSend" class="cf-send" title="Send (Enter)" aria-label="Send" disabled><i class="fi">&#xE724;</i></button>
+          </div>
         </div>
-        <div id="devTextBox" class="text-box hidden">
-          <textarea id="devTextInput" rows="3" placeholder="Type a message or paste a link…"></textarea>
-          <div class="text-actions"><small>Ctrl+Enter to send</small><button id="devTextCancel" class="btn">Cancel</button><button id="devTextSend" class="btn primary">Send</button></div>
-        </div>
-        <div class="section-head"><h2 id="devListTitle">Shared together</h2></div>
-        <div id="devItems" class="row-list"></div>
-        <div id="devEmpty" class="empty-note hidden"><b>Nothing shared yet</b><small>Drop files anywhere on this window to send them.</small></div>
       </section>
 
       <!-- RECEIVED -->
@@ -128,11 +133,10 @@
             <span><b>Save received files to</b><small id="recvFolder"></small></span>
             <span class="row-end">Change<i class="fi">&#xE76C;</i></span>
           </button>
-          <label class="setting-row">
+          <div class="setting-row">
             <i class="fi">&#xE72E;</i>
-            <span><b>Accept from</b><small id="acceptLabel">Nearby devices only</small></span>
-            <span class="row-end"><span class="switch-label" id="acceptState">On</span><input type="checkbox" id="recvNearbyOnly"><span class="switch"><i></i></span></span>
-          </label>
+            <span><b>Accept from</b><small>Paired devices only · every transfer is encrypted</small></span>
+          </div>
         </div>
         <div id="incomingSection" class="hidden">
           <div class="section-head"><h2>Receiving now</h2></div>
@@ -149,6 +153,167 @@
         <div class="chips-bar"><div id="historyFilters" class="chips"></div><button id="clearHistoryBtn" class="btn sm"><i class="fi">&#xE74D;</i>Clear history</button></div>
         <div id="historyList" class="history-list"></div>
         <div id="historyEmpty" class="empty-note hidden"><b>No transfers here yet</b><small>Everything you send and receive shows up here.</small></div>
+      </section>
+
+      <!-- CLIPBOARD -->
+      <section id="page-clipboard" class="page hidden">
+        <div id="clipHero" class="clip-hero">
+          <div class="clip-pulse"><i></i><i></i><span class="fi">&#xE77F;</span></div>
+          <div class="ready-text">
+            <span id="clipPill" class="ready-pill"><i class="dot on"></i><span id="clipPillTxt">Live</span></span>
+            <h2 id="clipHeroTitle">Universal clipboard</h2>
+            <small id="clipHeroSub"></small>
+          </div>
+          <div id="clipStats" class="clip-stats"></div>
+        </div>
+        <div class="settings-card">
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE769;</i>
+            <span><b>Pause clipboard sync</b><small>Stop sending and receiving copies with every device. Also in the tray menu.</small></span>
+            <input type="checkbox" id="clipPauseToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xEB9F;</i>
+            <span><b>Send copied images</b><small>Screenshots (Win+Shift+S) and copied pictures go to synced devices as PNG files.</small></span>
+            <input type="checkbox" id="clipImagesToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE72E;</i>
+            <span><b>Skip passwords</b><small>Don’t sync what password managers mark as secret.</small></span>
+            <input type="checkbox" id="clipSensitiveToggle"><span class="switch"><i></i></span>
+          </label>
+        </div>
+        <div class="section-head"><h2>Synced devices</h2><small id="clipSyncedHint"></small></div>
+        <div id="clipDevices" class="chips"></div>
+        <div class="section-head"><h2>Recent clips</h2><button id="clipClearBtn" class="btn sm"><i class="fi">&#xE74D;</i>Clear</button></div>
+        <div id="clipList" class="row-list"></div>
+        <div id="clipEmpty" class="empty-note"><b>Nothing synced yet</b><small>Copy something on this PC or a synced phone; it shows up here. Kept in memory only, never saved to disk.</small></div>
+      </section>
+
+      <!-- PHONE DESKTOP -->
+      <section id="page-phone" class="page hidden">
+        <div class="ph-hero">
+          <div class="ph-art"><i class="fi ph-monitor">&#xE7F4;</i><i class="fi ph-phone">&#xE8EA;</i></div>
+          <div class="ph-hero-text">
+            <h2>Your phone, as a PC desktop</h2>
+            <small>Open a full Android desktop in a window, or any app in its own resizable window, with your mouse, keyboard, clipboard and files. Everything stays between this PC and your phone.</small>
+          </div>
+        </div>
+
+        <div id="phAdbMissing" class="ph-card warn hidden">
+          <i class="fi">&#xE7BA;</i>
+          <span><b>adb wasn’t found on this PC</b><small>OnSpot uses Google’s free Android platform-tools (adb) to start OnSpot Desk on your phone. Install it, or point OnSpot at adb.exe if you already have it.</small></span>
+          <button id="phGetAdb" class="btn sm">Get platform-tools</button>
+          <button id="phPickAdb" class="btn sm">Find adb.exe…</button>
+        </div>
+
+        <div class="section-head"><h2>Phones</h2><button id="phRefresh" class="btn sm"><i class="fi">&#xE72C;</i>Refresh</button></div>
+        <div id="phDevices" class="ph-devices"></div>
+        <div id="phEmpty" class="ph-card steps hidden">
+          <b>Connect your phone</b>
+          <ol>
+            <li>On the phone, open <b>Settings › About phone</b> and tap <b>Build number</b> 7 times to unlock Developer options.</li>
+            <li>In <b>Developer options</b>, turn on <b>USB debugging</b> (Xiaomi/POCO: also <b>USB debugging (Security settings)</b>).</li>
+            <li>Plug the phone in with USB and tap <b>Allow</b>, or use <b>Wireless debugging</b> below.</li>
+          </ol>
+        </div>
+
+        <div class="section-head"><h2>Wireless</h2><small>Android 11 or newer · phone and PC on the same Wi-Fi</small></div>
+        <div class="ph-card ph-wireless">
+          <div class="ph-wl-col">
+            <b>Pair a new phone</b>
+            <small>Developer options › Wireless debugging › Pair device with pairing code</small>
+            <div class="ph-inline">
+              <input id="phPairAddr" placeholder="192.168.1.5:37123" spellcheck="false">
+              <input id="phPairCode" class="code" placeholder="Code" maxlength="6" inputmode="numeric" spellcheck="false">
+              <button id="phPairBtn" class="btn primary sm">Pair</button>
+            </div>
+          </div>
+          <div class="ph-wl-col">
+            <b>Connect a paired phone</b>
+            <small>The IP address &amp; port at the top of Wireless debugging</small>
+            <div class="ph-inline">
+              <input id="phConnAddr" placeholder="192.168.1.5:41865" spellcheck="false">
+              <button id="phConnBtn" class="btn sm">Connect</button>
+            </div>
+          </div>
+          <div id="phMdns" class="ph-mdns chips"></div>
+        </div>
+
+        <div id="phAppsHead" class="section-head hidden"><h2 id="phAppsTitle">Apps</h2>
+          <input id="phAppSearch" class="ph-search" placeholder="Search apps" spellcheck="false">
+          <button id="phAppsRefresh" class="btn sm" title="Reload apps"><i class="fi">&#xE72C;</i></button>
+        </div>
+        <div id="phApps" class="ph-apps hidden"></div>
+
+        <div class="section-head"><h2>Options</h2></div>
+        <div class="settings-card">
+          <div class="setting-row">
+            <i class="fi">&#xE8D3;</i>
+            <span><b>Text and icon size</b><small>How big Android draws things in your windows</small></span>
+            <div id="phScale" class="seg"><button data-v="0.85">Compact</button><button data-v="1">Default</button><button data-v="1.25">Large</button><button data-v="1.5">Larger</button></div>
+          </div>
+          <div class="setting-row">
+            <i class="fi">&#xE714;</i>
+            <span><b>Picture quality</b><small>Higher needs USB or fast Wi-Fi</small></span>
+            <div id="phQuality" class="seg"><button data-v="saver">Saver</button><button data-v="balanced">Balanced</button><button data-v="high">High</button><button data-v="ultra">Ultra</button></div>
+          </div>
+          <div class="setting-row">
+            <i class="fi">&#xE916;</i>
+            <span><b>Smoothness</b><small>Frames per second. 90 and 120 need a phone and link that keep up.</small></span>
+            <div id="phFps" class="seg"><button data-v="30">30</button><button data-v="60">60</button><button data-v="90">90</button><button data-v="120">120</button></div>
+          </div>
+          <div class="setting-row">
+            <i class="fi">&#xE786;</i>
+            <span><b>Video format</b><small>H.265 (HEVC) looks sharper at the same speed, when both the phone and this PC support it</small></span>
+            <div id="phCodec" class="seg"><button data-v="h264">H.264</button><button data-v="h265">H.265</button></div>
+          </div>
+          <div class="setting-row">
+            <i class="fi">&#xE962;</i>
+            <span><b>Mouse acts as</b><small>Touch works like a finger (best for phone apps). Mouse gives hover and text selection.</small></span>
+            <div id="phMouse" class="seg"><button data-v="touch">Touch</button><button data-v="mouse">Mouse</button></div>
+          </div>
+          <div class="setting-row">
+            <i class="fi">&#xE8B0;</i>
+            <span><b>Right-click</b><small>Go back, or open the app’s menu like on a PC</small></span>
+            <div id="phRight" class="seg"><button data-v="back">Back</button><button data-v="menu">Menu</button></div>
+          </div>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE77F;</i>
+            <span><b>Share the clipboard</b><small>Copy on the PC and paste on the phone, and the other way round, while connected</small></span>
+            <input type="checkbox" id="phClipToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE767;</i>
+            <span><b>Phone sound on this PC</b><small>Android 10+. While it plays here, the phone’s own speaker stays quiet.</small></span>
+            <input type="checkbox" id="phSoundToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE7E7;</i>
+            <span><b>Phone notifications on this PC</b><small>New notifications appear as Windows notifications; click one to open the app.</small></span>
+            <input type="checkbox" id="phNotifyToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE708;</i>
+            <span><b>Turn the phone screen off with the desktop</b><small>Saves battery; your apps keep running on the PC. Wake it from the window’s ⋯ menu.</small></span>
+            <input type="checkbox" id="phScreenOffToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE945;</i>
+            <span><b>Keep the phone awake</b><small>While connected. Undone when you disconnect.</small></span>
+            <input type="checkbox" id="phAwakeToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE701;</i>
+            <span><b>Direct Wi-Fi link</b><small>Wireless phones send picture and sound over an encrypted direct connection: faster than the adb tunnel.</small></span>
+            <input type="checkbox" id="phDirectToggle"><span class="switch"><i></i></span>
+          </label>
+          <label class="setting-row toggle-row">
+            <i class="fi">&#xE737;</i>
+            <span><b>Android desktop mode</b><small>Apps on the phone desktop open as movable windows. Turns on the phone’s own freeform/desktop settings.</small></span>
+            <input type="checkbox" id="phFreeToggle"><span class="switch"><i></i></span>
+          </label>
+        </div>
       </section>
     </main>
   </div>
@@ -181,6 +346,7 @@
 
 <div id="dropOverlay" class="drop-overlay hidden"><div class="drop-card"><div class="stack-illus small"><span class="sc c1"></span><span class="sc c2"></span><span class="sc c3"><span class="sc-in"></span></span></div><strong id="dropText">Drop to send</strong><small id="dropSub">Drop on a device to send straight away</small></div></div>
 <div id="requests"></div>
+<div id="arrivals" aria-live="polite"></div>
 <div id="toast" class="hidden"></div>
 
 <!-- Settings -->
@@ -217,10 +383,7 @@
         <label>Save received files to
           <div class="dir-row"><input id="setDir" readonly><button id="dirBtn" class="btn">Browse…</button></div>
         </label>
-        <label class="toggle-row">
-          <span><b>Only accept from Nearby devices</b><small>Files and messages from anything not in your Nearby list are blocked.</small></span>
-          <input type="checkbox" id="setNearbyOnly"><span class="switch"><i></i></span>
-        </label>
+        <p class="hint">🔒 Everything is encrypted, and only devices you have paired with can send to this PC. To unpair one, open it and choose Unpair.</p>
       </div>
       <div class="field-group">
         <div class="group-title">General</div>
@@ -234,5 +397,6 @@
   </div>
 </div>
 <script src="renderer.js"></script>
+<script src="phone-hub.js"></script>
 </body>
 </html>

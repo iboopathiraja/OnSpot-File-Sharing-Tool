@@ -53,7 +53,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val networkState = core.networkState
     val isDeviceReady = core.isDeviceReady
     val connectionMode = core.connectionMode
-    val receiveNearbyOnly = core.receiveNearbyOnly
+    val pairRequest = core.pairRequest
+    val pairDialog = core.pairDialog
+    val paired = core.paired
     val identity = core.identity
     val isDiscovering = core.isDiscovering
     val recentTransfers = core.recentTransfers
@@ -70,6 +72,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** Received items newer than this get a badge on the Receive tab. */
     private val _receiveSeenAt = MutableStateFlow(System.currentTimeMillis())
     val receiveSeenAt: StateFlow<Long> = _receiveSeenAt
+
+    /** When this screen started: older received items don't count as unread in the chat list. */
+    val startedAt: Long = System.currentTimeMillis()
+
+    /** Per chat (device name): when it was last opened. Newer incoming items are unread. */
+    private val _chatSeen = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val chatSeen: StateFlow<Map<String, Long>> = _chatSeen
+
+    fun markChatSeen(name: String) = _chatSeen.update { it + (name to System.currentTimeMillis()) }
 
     private val runs = HashMap<String, MutableSet<String>>()
     private var seq = 0
@@ -207,8 +218,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markReceiveSeen() { _receiveSeenAt.value = System.currentTimeMillis() }
     fun setConnectionMode(mode: String) = core.setConnectionMode(mode)
-    fun setReceiveNearbyOnly(on: Boolean) = core.setReceiveNearbyOnly(on)
+    fun pair(deviceId: String) = core.pair(deviceId)
+    fun cancelPair(fp: String) = core.cancelPair(fp)
+    fun dismissPairDialog() = core.dismissPairDialog()
+    fun respondToPairRequest(approved: Boolean) = core.respondToPairRequest(approved)
+    fun unpair(deviceId: String) = core.unpair(deviceId)
     fun setIdentity(name: String, avatarIndex: Int) = core.setIdentity(name, avatarIndex)
+
+    /** This phone's profile photo id, or null for the preset picture. */
+    val selfPhoto = core.selfPhoto
+    suspend fun importPhoto(uri: android.net.Uri): String? = core.importPhoto(uri)
+    fun setPhoto(id: String?) = core.setPhoto(id)
     fun rescan() = core.rescan()
     fun respondToClipboardRequest(deviceId: String, approved: Boolean) = core.respondToClipboardRequest(deviceId, approved)
     fun toggleClipboardShare(deviceId: String) = core.toggleClipboardShare(deviceId)

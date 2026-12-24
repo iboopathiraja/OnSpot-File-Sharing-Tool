@@ -43,14 +43,18 @@ class Settings {
 const defaultsFor = (downloads) => ({
   deviceName: os.hostname(),
   avatarIndex: 1 + Math.floor(Math.random() * 11),
+  customAvatar: null, // id of this PC's own profile photo (userData\avatars), or null for the preset
   receiveDir: path.join(downloads, 'OnSpot'),
   onboarded: false,
   startWithWindows: false,
   startMinimized: true,
   connectionMode: 'wifi', // 'wifi' = whole network, 'hotspot' = direct hotspot link
   networkInterface: 'auto',
-  receiveFrom: 'nearby', // 'nearby' = only devices in the Nearby list, 'anyone' = any sender
-  clipboardPeers: {}, // device name -> { host } pinned when clipboard sync was approved
+  pairedDevices: {}, // certificate fingerprint -> { name, pairedAt }: the only devices that may send to us
+  clipboardPeers: {}, // device name -> { fp }: the paired key clipboard sync was approved with
+  clipboardPaused: false, // one switch to stop clipboard sync with everyone
+  clipboardImages: false, // also send copied images (screenshots) to synced devices, as PNG files
+  clipboardSkipSensitive: true, // never sync what password managers mark as secret
 });
 
 module.exports = { Settings, defaultsFor, writeFileAtomic, readJson };

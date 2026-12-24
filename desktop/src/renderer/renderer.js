@@ -12,12 +12,31 @@ let historySearch = '';
 let recvFilter = null; // device name or null
 let receiveSeenAt = Date.now();
 let editAvatar = 1;
+let editPhoto = null; // photo id chosen in the settings dialog (null = use the preset)
 let editMode = 'wifi';
 let pickedDir = null;
 let dragDepth = 0;
 let textSeq = 0;
 
-const avatarSrc = (i) => `avatars/avatar_${i || 1}.png`;
+// An avatar "key" is a preset number (1-11) or 'p:<id>' for a profile photo already loaded.
+const avatarSrc = (i) => (typeof i === 'string' && i.startsWith('p:') ? photoCache.get(i.slice(2)) : `avatars/avatar_${i || 1}.png`);
+const photoCache = new Map(); // photo id -> data URL
+const photoPending = new Set();
+/** Loads a photo once; until it is here the preset picture shows, then everything re-renders. */
+function wantPhoto(id) {
+  if (!id || photoCache.has(id) || photoPending.has(id)) return;
+  photoPending.add(id);
+  api.photo(id).then((url) => {
+    photoPending.delete(id);
+    if (url) { photoCache.set(id, url); render(); }
+  }, () => photoPending.delete(id));
+}
+function keyFor(photo, idx) {
+  if (photo) { wantPhoto(photo); if (photoCache.has(photo)) return `p:${photo}`; }
+  return idx || 1;
+}
+const devKey = (d) => (d ? keyFor(d.photo, d.avatarIndex) : 1);
+const selfKey = () => keyFor(state.self.photo, state.self.avatarIndex);
 const isImage = (n) => /\.(png|jpe?g|gif|bmp|webp)$/i.test(n || '');
 const deviceByName = (name) => state.devices.find((d) => d.name === name);
 const isActive = (t) => t.state === 'transferring' || t.state === 'queued';
@@ -29,8 +48,7 @@ function tintOf(name) {
   return TINTS[Math.abs(h) % TINTS.length];
 }
 function avatarOf(name) {
-  const d = deviceByName(name);
-  return d ? d.avatarIndex : 1;
+  return devKey(deviceByName(name));
 }
 
 function el(tag, props = {}, ...kids) {
@@ -73,30 +91,148 @@ function icon(name, size = 16) {
   i.style.fontSize = `${size}px`;
   return i;
 }
+// ---- motion -----------------------------------------------------------------------------------
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+/**
+ * A number that glides toward its target on every animation frame, so progress reported every
+ * 100 ms reads as one continuous motion instead of a staircase of jumps. It is a critically damped
+ * spring: speed changes smoothly too, and moving forward it never overshoots the real value.
+ * All glides share one requestAnimationFrame loop that stops when everything has settled.
+ */
+const glide = (() => {
+  const live = new Set();
+  let raf = 0, last = 0;
+  function frame(now) {
+    const dt = Math.min(64, last ? now - last : 16);
+    last = now;
+    for (const g of live) {
+      const w = 1000 / g.tau, s = dt / 1000;
+      for (let k = 0; k < 2; k++) { // two half-steps keep the spring stable on slow frames
+        g.vel += (w * w * (g.t - g.v) - 2 * w * g.vel) * (s / 2);
+        g.v += g.vel * (s / 2);
+      }
+      if ((g.vel > 0 && g.v > g.t) || (g.vel < 0 && g.v < g.t)) { g.v = g.t; g.vel = 0; }
+      if (Math.abs(g.t - g.v) < 0.0005 && Math.abs(g.vel) < 0.01) { g.v = g.t; g.vel = 0; live.delete(g); }
+      g.apply(g.v);
+    }
+    if (live.size) raf = requestAnimationFrame(frame); else { raf = 0; last = 0; }
+  }
+  return (apply, tau = 110) => {
+    const g = { v: 0, t: 0, vel: 0, tau, apply };
+    return {
+      get value() { return g.v; },
+      to(t, instant) {
+        g.t = t;
+        if (instant || reduceMotion.matches || document.hidden) { g.v = t; g.vel = 0; live.delete(g); apply(t); return; }
+        if (g.v === t) return;
+        live.add(g);
+        if (!raf) raf = requestAnimationFrame(frame);
+      },
+    };
+  };
+})();
+
+/**
+ * A progress ring: the arc glides, a comet orbits it while bytes move, and when the run ends the
+ * arc closes the circle and fades (or turns red and fades, if something failed).
+ */
 function svgRing(viewBox, r) {
   const ns = 'http://www.w3.org/2000/svg';
   const s = document.createElementNS(ns, 'svg');
   s.setAttribute('viewBox', `0 0 ${viewBox} ${viewBox}`);
+  s.classList.add('pring');
   const mk = (c) => {
     const ci = document.createElementNS(ns, 'circle');
     ci.setAttribute('cx', viewBox / 2); ci.setAttribute('cy', viewBox / 2); ci.setAttribute('r', r);
     ci.setAttribute('class', c);
     return ci;
   };
-  const trk = mk('trk'), arc = mk('arc');
+  const trk = mk('trk'), arc = mk('arc'), glint = mk('glint');
   const C = 2 * Math.PI * r;
   arc.style.strokeDasharray = String(C);
   arc.style.strokeDashoffset = String(C);
-  s.append(trk, arc);
-  return { svg: s, set: (f) => { arc.style.strokeDashoffset = String(C * (1 - Math.max(0, Math.min(1, f)))); } };
+  glint.style.strokeDasharray = `${C * 0.07} ${C}`;
+  s.append(trk, arc, glint);
+  const g = glide((f) => { arc.style.strokeDashoffset = String(C * (1 - Math.max(0, Math.min(1, f)))); });
+  let busy = false, timer = 0;
+  return {
+    svg: s,
+    set: (f) => g.to(f),
+    /** busy: files moving now; ok: how the run ended (only read when busy turns false). */
+    run(isBusy, f, ok = true) {
+      if (isBusy) {
+        clearTimeout(timer);
+        s.classList.remove('ring-end', 'bad');
+        s.classList.add('ring-live');
+        g.to(Math.max(0.02, f));
+        busy = true;
+      } else if (busy) {
+        busy = false;
+        s.classList.remove('ring-live');
+        s.classList.toggle('bad', !ok);
+        s.classList.add('ring-end');
+        if (ok) g.to(1);
+        timer = setTimeout(() => { s.classList.remove('ring-end', 'bad'); g.to(0, true); }, 950);
+      }
+    },
+  };
 }
+
+/**
+ * A progress bar that glides while bytes flow (with a sheen running along it), sweeps while
+ * waiting, fills and turns green when the transfer completes, then folds away. Rows that were
+ * already finished when they appeared never show it.
+ */
+function makeBar() {
+  const fill = el('i');
+  const bar = el('div', { class: 'bar hidden' }, fill);
+  const g = glide((v) => { fill.style.clipPath = `inset(0 ${(100 - v * 100).toFixed(2)}% 0 0 round 2px)`; });
+  let phase = 'idle', timer = 0;
+  return {
+    el: bar,
+    set(state, progress) {
+      const running = state === 'queued' || state === 'transferring';
+      if (running) {
+        clearTimeout(timer);
+        bar.classList.remove('hidden', 'done', 'failed', 'leaving');
+        bar.classList.toggle('queued', state === 'queued');
+        if (state === 'queued') g.to(0, true);
+        else g.to(Math.max(0.015, progress || 0), phase === 'idle' && progress > 0.05);
+        phase = 'running';
+      } else if (phase === 'running') {
+        phase = 'ended';
+        const ok = state === 'done';
+        bar.classList.remove('queued');
+        bar.classList.add(ok ? 'done' : 'failed');
+        if (ok) g.to(1);
+        timer = setTimeout(() => {
+          bar.classList.add('leaving');
+          timer = setTimeout(() => bar.classList.add('hidden'), 340);
+        }, ok ? 750 : 1400);
+      } else if (phase === 'idle') bar.classList.add('hidden');
+    },
+  };
+}
+
+/** Marks a node for a moment (a finish flash, a burst), restarting the animation if it is already on. */
+function flash(node, cls, ms) {
+  node.classList.remove(cls);
+  void node.offsetWidth;
+  node.classList.add(cls);
+  clearTimeout(node[`_${cls}`]);
+  node[`_${cls}`] = setTimeout(() => node.classList.remove(cls), ms);
+}
+/** 'Fresh' items (that arrived or were sent just now) get an entrance; old ones are simply there. */
+const isFresh = (t) => Date.now() - (t.ts || 0) < 5000;
 
 const FILE_TYPES = [
   ['image', /\.(png|jpe?g|gif|bmp|webp|heic|svg|tiff?)$/i],
   ['video', /\.(mp4|mkv|mov|avi|webm|m4v|3gp)$/i],
   ['audio', /\.(mp3|wav|flac|aac|ogg|m4a|opus)$/i],
   ['pdf', /\.pdf$/i],
-  ['doc', /\.(docx?|xlsx?|pptx?|txt|rtf|odt|csv|md)$/i],
+  ['sheet', /\.(xlsx?|xlsm|ods|csv|tsv)$/i],
+  ['slides', /\.(pptx?|odp|key)$/i],
+  ['doc', /\.(docx?|txt|rtf|odt|md|pages)$/i],
   ['archive', /\.(zip|rar|7z|tar|gz|bz2|xz)$/i],
   ['app', /\.(apk|exe|msi|appx|dmg)$/i],
   ['code', /\.(js|ts|py|java|kt|c|cpp|h|cs|go|rs|html|css|json|xml|sh)$/i],
@@ -104,10 +240,32 @@ const FILE_TYPES = [
 const fileType = (n) => (FILE_TYPES.find(([, re]) => re.test(n || '')) || ['other'])[0];
 const extLabel = (n) => ((n && n.includes('.') ? n.split('.').pop() : '') || 'FILE').slice(0, 4).toUpperCase();
 
+// A file as a document: a small page with a folded corner and a glyph for its kind. The extension
+// itself is shown in the text next to it ("2.8 MB · MP4"), not inside the icon.
+const FILE_GLYPH = {
+  image: '\uE91B', video: '\uE714', audio: '\uE8D6', pdf: '\uEA90', sheet: '\uE80A', slides: '\uE786',
+  doc: '\uE8E4', archive: '\uF012', app: '\uE7B8', code: '\uE943', other: '\uE7C3', text: '\uE8D2',
+};
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function pageShape() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 32 40');
+  svg.setAttribute('class', 'page');
+  svg.setAttribute('aria-hidden', 'true');
+  const body = document.createElementNS(SVG_NS, 'path');
+  body.setAttribute('class', 'pg');
+  body.setAttribute('d', 'M6 1.5h14.5l9 9V35.5A3 3 0 0 1 26.5 38.5H6A3 3 0 0 1 3 35.5V4.5A3 3 0 0 1 6 1.5Z');
+  const fold = document.createElementNS(SVG_NS, 'path');
+  fold.setAttribute('class', 'fold');
+  fold.setAttribute('d', 'M20.5 1.5V7.5a3 3 0 0 0 3 3h6Z');
+  svg.append(body, fold);
+  return svg;
+}
 function fileIcon(name, kind) {
-  if (kind === 'text') return el('div', { class: 'file-ic ft-text' }, icon('text', 18));
-  if (kind === 'folder') return el('div', { class: 'file-ic ft-folder' }, icon('folder', 18));
-  return el('div', { class: `file-ic ft-${fileType(name)}`, textContent: extLabel(name) });
+  if (kind === 'folder') return el('div', { class: 'file-ic ft-folder is-folder' }, icon('folder', 20));
+  const type = kind === 'text' ? 'text' : fileType(name);
+  const glyph = el('i', { class: 'fi', textContent: FILE_GLYPH[type] || FILE_GLYPH.other });
+  return el('div', { class: `file-ic ft-${type}`, title: kind === 'text' ? 'Message' : extLabel(name) }, pageShape(), glyph);
 }
 
 function fmtSize(n) {
@@ -236,31 +394,36 @@ async function nativeMenu(e, items, run) {
 }
 
 // ---- navigation ------------------------------------------------------------------
-const PAGES = ['home', 'device', 'received', 'activity'];
+const PAGES = ['home', 'device', 'received', 'activity', 'clipboard', 'phone'];
 function showPage(p) {
   const changed = p !== page;
   page = p;
   document.querySelectorAll('.nav-item[data-page]').forEach((b) => b.classList.toggle('sel', b.dataset.page === p));
   for (const k of PAGES) $(`page-${k}`).classList.toggle('hidden', k !== p);
   $('backBtn').classList.toggle('hidden', p !== 'device');
+  $('scroller').classList.toggle('chat-mode', p === 'device');
   if (p === 'received') receiveSeenAt = Date.now();
-  if (p !== 'device') closeDevText();
   if (p !== 'activity' && historySearch) { $('globalSearch').value = ''; historySearch = ''; }
   if (changed) $('scroller').scrollTop = 0;
   render();
 }
 document.querySelectorAll('.nav-item[data-page]').forEach((b) => { b.onclick = () => showPage(b.dataset.page); });
 function openDevice(name) {
-  if (currentDevice !== name) { devCache.forEach((v) => v.el.remove()); devCache.clear(); stackKey = ''; }
+  const fresh = currentDevice !== name || page !== 'device';
+  if (currentDevice !== name) { devCache.forEach((v) => v.el.remove()); devCache.clear(); stackKey = ''; closeDevText(); }
   currentDevice = name;
+  if (fresh) { chatStick = true; chatCount = 0; }
   showPage('device');
+  scrollChatToEnd();
+  const ta = $('devTextInput');
+  if (!ta.disabled) ta.focus();
   api.refresh();
 }
 $('backBtn').onclick = () => showPage('home');
 
 // ---- render ----------------------------------------------------------------------
 function render() {
-  $('selfAvatar').src = avatarSrc(state.self.avatarIndex);
+  $('selfAvatar').src = avatarSrc(selfKey());
   $('selfName').textContent = state.self.name || 'This PC';
   renderNet();
   renderSide();
@@ -270,9 +433,13 @@ function render() {
   if (page === 'device') renderDevice();
   if (page === 'received') renderReceived();
   if (page === 'activity') renderHistory();
+  if (page === 'clipboard') renderClipboard();
+  if (page === 'phone' && window.renderPhoneHub) window.renderPhoneHub();
+  renderClipNav();
   renderDock();
   renderSheet();
   renderRequests();
+  renderArrivals();
 }
 
 function renderNet() {
@@ -296,6 +463,12 @@ function renderHeader() {
   } else if (page === 'received') {
     title = 'Received';
     sub = `Visible as “${state.self.name || ''}”`;
+  } else if (page === 'phone') {
+    title = 'Phone desktop';
+    sub = 'Use your Android phone on this PC';
+  } else if (page === 'clipboard') {
+    title = 'Clipboard';
+    sub = 'Copy on one device, paste on another, instantly';
   } else {
     title = 'Activity';
     sub = historySearch ? `Results for “${historySearch}”` : plural(state.transfers.length, 'item');
@@ -304,10 +477,135 @@ function renderHeader() {
   $('pageSub').textContent = sub;
 }
 
+let lastBadgeCount = 0;
 function renderBadge() {
   const n = page === 'received' ? 0 : state.transfers.filter((t) => t.incoming && t.ts > receiveSeenAt && t.state !== 'failed').length;
   $('recvBadge').textContent = n > 99 ? '99+' : String(n);
   $('recvBadge').classList.toggle('hidden', !n);
+  if (n > lastBadgeCount) flash($('recvBadge'), 'bump', 600);
+  lastBadgeCount = n;
+}
+
+// ---- arrivals: an animated card while something comes in ------------------------------------------
+// Files arriving from a device you are not looking at slide in as a card at the top right: the
+// sender's picture inside a live ring with an arrow bobbing down, a flowing bar, then a ✓ that pops
+// when everything has landed ("Received from Pixel 9 · Open"), and the card slides away. Messages
+// show their text with a Copy button. Click the card to open the chat; hovering keeps it open.
+const arrivalSince = Date.now();
+const arrivalRunEnd = new Map(); // device -> files up to this time were already shown
+const seenArrivalTexts = new Set();
+let arrival = null;
+function renderArrivals() {
+  const fresh = state.transfers.filter((t) => t.incoming && t.ts >= arrivalSince);
+  const viewing = page === 'device' ? currentDevice : null;
+  const active = fresh.filter((t) => t.kind === 'file' && isActive(t));
+  let a = arrival;
+  if (active.length) {
+    const peer = active[active.length - 1].device;
+    if (peer === viewing) { closeArrival(); return; }
+    if (!a || a.peer !== peer || a.textId) {
+      const start = Math.max(arrivalRunEnd.get(peer) || arrivalSince, Math.min(...active.map((t) => t.ts)) - 15000);
+      a = openArrival({ peer, start, ids: new Set() });
+    }
+    a.doneAt = 0;
+    clearTimeout(a.timer);
+  } else if (a && !a.textId && !a.doneAt) {
+    a.doneAt = Date.now();
+    scheduleArrivalClose(a, 4500);
+  }
+  if (a && !a.textId) {
+    const run = fresh.filter((t) => t.kind === 'file' && t.device === a.peer && t.ts >= a.start);
+    run.forEach((t) => a.ids.add(t.id));
+    if (a.doneAt) arrivalRunEnd.set(a.peer, Math.max(a.start, ...run.map((t) => t.ts)) + 1);
+  }
+  const texts = fresh.filter((t) => t.kind === 'text' && !seenArrivalTexts.has(t.id));
+  texts.forEach((t) => seenArrivalTexts.add(t.id));
+  const text = texts[texts.length - 1];
+  if (text && !active.length && text.device !== viewing) {
+    a = openArrival({ peer: text.device, textId: text.id, ids: new Set() });
+    scheduleArrivalClose(a, 6000);
+  }
+  if (arrival) drawArrival(arrival);
+}
+function scheduleArrivalClose(a, ms) {
+  clearTimeout(a.timer);
+  a.closeIn = ms;
+  if (!a.hover) a.timer = setTimeout(() => { if (arrival === a) closeArrival(); }, ms);
+}
+function closeArrival() {
+  const a = arrival;
+  if (!a) return;
+  arrival = null;
+  clearTimeout(a.timer);
+  a.el.classList.add('leaving');
+  setTimeout(() => a.el.remove(), 320);
+}
+function openArrival(a) {
+  closeArrival();
+  const d = deviceByName(a.peer);
+  const img = el('img', { alt: '', src: avatarSrc(d ? devKey(d) : 1) });
+  const ring = svgRing(64, 29);
+  const badge = el('span', { class: 'arr-badge' }, icon('down', 11));
+  const title = el('b');
+  const sub = el('small');
+  const body = el('span', { class: 'arr-body hidden' });
+  const bar = makeBar();
+  const act = el('div', { class: 'arr-act' });
+  const close = el('button', { class: 'arr-x', title: 'Dismiss', onclick: (e) => { e.stopPropagation(); if (arrival === a) closeArrival(); } }, icon('x', 10));
+  a.el = el('div', { class: `arrival${a.textId ? ' is-text' : ''}` },
+    el('span', { class: 'arr-av' }, ring.svg, img, a.textId ? null : badge),
+    el('span', { class: 'arr-main' }, title, a.textId ? body : sub, a.textId ? null : bar.el),
+    act, close);
+  Object.assign(a, { ring, badge, title, sub, body, bar, act, actKey: '' });
+  a.el.addEventListener('click', () => { if (arrival === a) closeArrival(); openDevice(a.peer); });
+  a.el.addEventListener('mouseenter', () => { a.hover = true; clearTimeout(a.timer); });
+  a.el.addEventListener('mouseleave', () => { a.hover = false; if (a.closeIn) scheduleArrivalClose(a, 2000); });
+  $('arrivals').append(a.el);
+  arrival = a;
+  return a;
+}
+function drawArrival(a) {
+  if (a.textId) {
+    const t = state.transfers.find((x) => x.id === a.textId);
+    a.title.textContent = a.peer;
+    a.body.textContent = t ? t.text : '';
+    a.body.classList.remove('hidden');
+    if (a.actKey !== 'copy') {
+      a.actKey = 'copy';
+      a.act.replaceChildren(el('button', { class: 'btn sm', onclick: (e) => { e.stopPropagation(); api.copyText(t ? t.text : ''); toast('Copied to clipboard'); closeArrival(); } }, icon('copy', 12), ' Copy'));
+    }
+    return;
+  }
+  const files = state.transfers.filter((t) => a.ids.has(t.id));
+  const total = files.reduce((s, t) => s + (t.size || 0), 0);
+  const done = files.reduce((s, t) => s + (t.state === 'done' ? (t.size || 0) : (t.bytes || 0)), 0);
+  const landed = files.filter((t) => t.state === 'done').length;
+  const failed = files.filter((t) => t.state === 'failed' || t.state === 'cancelled').length;
+  const finished = !!a.doneAt;
+  const f = total ? done / total : 0;
+  a.ring.run(!finished, f, !failed);
+  a.bar.set(finished ? (failed ? 'failed' : 'done') : (files.every((t) => t.state === 'queued') ? 'queued' : 'transferring'), f);
+  a.el.classList.toggle('done', finished && !failed);
+  a.el.classList.toggle('bad', finished && !!failed);
+  const badgeKey = finished ? (failed ? 'x' : 'check') : 'down';
+  if (a.badgeKey !== badgeKey) {
+    a.badgeKey = badgeKey;
+    a.badge.replaceChildren(icon(badgeKey, 11));
+    if (finished) { flash(a.badge, 'pop', 600); flash(a.el, 'landed', 700); }
+  }
+  a.title.textContent = !finished ? `${a.peer} is sending you ${files.length === 1 ? 'a file' : plural(files.length, 'file')}`
+    : failed ? `${failed} of ${files.length} didn’t arrive` : `Received from ${a.peer}`;
+  a.sub.textContent = files.length === 1
+    ? `${files[0].name} · ${finished ? fmtSize(total) : `${Math.round(f * 100)}%`}`
+    : finished ? `${plural(landed, 'file')} · ${fmtSize(total)}` : `${landed} of ${files.length} · ${fmtSize(done)} of ${fmtSize(total)}`;
+  const one = finished && files.length === 1 && landed === 1 ? files[0] : null;
+  const k = one ? `open:${one.id}` : (finished && landed ? 'show' : '');
+  if (k !== a.actKey) {
+    a.actKey = k;
+    a.act.replaceChildren(...(one
+      ? [el('button', { class: 'btn sm primary', onclick: (e) => { e.stopPropagation(); api.openTransfer(one.id); closeArrival(); } }, 'Open')]
+      : k === 'show' ? [el('button', { class: 'btn sm', onclick: (e) => { e.stopPropagation(); closeArrival(); showPage('received'); } }, 'View')] : []));
+  }
 }
 
 // ---- device activity (ring + ✓/✕ after a run) ------------------------------------------
@@ -343,9 +641,23 @@ function flashOutcome(name) {
   setTimeout(render, 2600);
 }
 
+const fmtCode = (c) => (c ? `${c.slice(0, 3)} ${c.slice(3)}` : '');
+
+/** Asks `name` to pair; the code shown must match the one on the other device. */
+async function startPair(name) {
+  const r = await api.pair(name);
+  if (!r || !r.ok) { toast((r && r.error) || 'Could not reach the device'); return; }
+  if (r.paired) { toast(`Already paired with ${name}`); return; }
+  toast(`Code ${fmtCode(r.code)} · accept on ${name} if it shows the same code`);
+  render();
+}
+
 function personStatus(d, act, inSheet) {
   const o = outcome.get(d.name);
   if (!d.online) return { text: d.lastActivity ? `Seen ${fmtDay(d.lastActivity).toLowerCase()}` : 'Offline' };
+  if (d.outdated) return { text: 'Needs update', cls: 'bad' };
+  if (d.pairState === 'pending') return { text: `Code ${fmtCode(d.pairCode)}`, cls: 'busy' };
+  if (!d.paired) return { text: inSheet ? 'Click to pair' : 'Not paired', cls: 'warn' };
   if (act.busy) return act.queuedOnly ? { text: 'Waiting…', cls: 'busy' } : { text: `${Math.round(act.progress * 100)}%`, cls: 'busy' };
   if (o && o.until > Date.now()) return o.ok ? { text: 'Sent', cls: 'ok' } : { text: `${o.failed} failed`, cls: 'bad' };
   if (d.conflict) return { text: 'Name used twice', cls: 'bad' };
@@ -362,7 +674,11 @@ function makePerson(d0, inSheet) {
   const nameEl = el('span', { class: 'pn' });
   const sub = el('span', { class: 'ps' });
   const btn = el('button', { class: 'person' }, el('span', { class: 'pa' }, ring.svg, img, dot, badge), nameEl, sub);
-  btn.addEventListener('click', () => (inSheet ? sendTrayTo(name) : openDevice(name)));
+  btn.addEventListener('click', () => {
+    const d = deviceByName(name);
+    if (inSheet && d && d.online && !d.paired && !d.outdated) { startPair(name); return; }
+    if (inSheet) sendTrayTo(name); else openDevice(name);
+  });
   if (!inSheet) btn.addEventListener('contextmenu', (e) => deviceMenu(e, name));
   addDropTarget(btn, name);
   let lastBadge = '';
@@ -370,13 +686,14 @@ function makePerson(d0, inSheet) {
     el: btn,
     update(d) {
       const act = deviceActivity(d.name);
-      if (img.dataset.idx !== String(d.avatarIndex)) { img.dataset.idx = String(d.avatarIndex); img.src = avatarSrc(d.avatarIndex); }
+      if (img.dataset.idx !== String(devKey(d))) { img.dataset.idx = String(devKey(d)); img.src = avatarSrc(devKey(d)); }
       nameEl.textContent = d.name;
       btn.title = d.online ? `${d.name}${d.host ? ` · ${d.host}` : ''}` : `${d.name} is offline`;
       btn.classList.toggle('off', !d.online);
       btn.classList.toggle('sending', !!act.busy);
       dot.classList.toggle('on', d.online);
-      ring.set(act.busy ? Math.max(0.02, act.progress) : 0);
+      const o0 = outcome.get(d.name);
+      ring.run(!!act.busy, act.progress, !o0 || o0.ok);
       const st = personStatus(d, act, inSheet);
       sub.textContent = st.text;
       sub.className = `ps ${st.cls || ''}`;
@@ -386,6 +703,7 @@ function makePerson(d0, inSheet) {
         lastBadge = b;
         badge.className = `badge-ic ${b}${b ? '' : ' hidden'}`;
         badge.replaceChildren(...(b ? [icon(b === 'ok' ? 'check' : 'x', 10)] : []));
+        if (b) flash(btn.querySelector('.pa'), b === 'ok' ? 'burst' : 'burst-bad', 800);
       }
       dot.classList.toggle('hidden', !!b);
     },
@@ -394,15 +712,19 @@ function makePerson(d0, inSheet) {
 
 function deviceMenu(e, name) {
   const d = deviceByName(name);
-  const online = !!(d && d.online);
+  const paired = !!(d && d.paired);
+  const online = !!(d && d.online) && paired;
   nativeMenu(e, [
     { id: 'files', label: 'Send files…', enabled: online },
     { id: 'folder', label: 'Send a folder…', enabled: online },
     { id: 'clip', label: 'Send clipboard', enabled: online },
     { type: 'separator' },
+    paired ? { id: 'unpair', label: 'Unpair' } : { id: 'pair', label: 'Pair…', enabled: !!(d && d.online && !d.outdated) },
     { id: 'open', label: `Open ${name}` },
     { id: 'history', label: 'Show activity' },
   ], {
+    pair: () => startPair(name),
+    unpair: () => confirmUnpair(name),
     files: async () => sendPathsTo(name, await api.pickFiles()),
     folder: async () => sendPathsTo(name, await api.pickFolderToSend()),
     clip: async () => { const r = await api.sendClipboardNow(name); toast(r.ok ? 'Clipboard sent' : r.error); },
@@ -411,16 +733,52 @@ function deviceMenu(e, name) {
   });
 }
 
-// ---- navigation pane: device list ---------------------------------------------------------
+// ---- chats: last message + unread per device ---------------------------------------------------
+const appStartedAt = Date.now();
+let chatSeen = {};
+try { chatSeen = JSON.parse(localStorage.getItem('chatSeen') || '{}') || {}; } catch { chatSeen = {}; }
+function markChatSeen(name) {
+  chatSeen[name] = Date.now();
+  try { localStorage.setItem('chatSeen', JSON.stringify(chatSeen)); } catch { /* ignore */ }
+}
+function lastItemOf(name) {
+  let last = null;
+  for (const t of state.transfers) if (t.device === name && (!last || t.ts > last.ts)) last = t;
+  return last;
+}
+function unreadOf(name) {
+  if (page === 'device' && currentDevice === name) return 0;
+  const since = chatSeen[name] || appStartedAt;
+  return state.transfers.filter((t) => t.device === name && t.incoming && t.ts > since && t.state !== 'failed').length;
+}
+/** "You: report.pdf", "See you at 5", "Photo" … one line for the chat list. */
+function previewOf(t) {
+  const what = t.kind === 'text' ? (t.text || '').replace(/\s+/g, ' ') : (isImage(t.name) ? `🖼 ${t.name}` : `📎 ${t.name}`);
+  return `${t.incoming ? '' : 'You: '}${what}`;
+}
+function fmtShortTime(ts) {
+  const d = new Date(ts), n = new Date();
+  if (d.toDateString() === n.toDateString()) return fmtTime(ts);
+  if (n - d < 6 * 864e5) return d.toLocaleDateString([], { weekday: 'short' });
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+
+// ---- navigation pane: device list, shown as chats ------------------------------------------------
 const sideCache = new Map();
 function makeSideDev(d0) {
   const name = d0.name;
   const img = el('img', { alt: '' });
-  const ring = svgRing(38, 17);
+  const ring = svgRing(46, 21);
   const dot = el('i');
   const nameEl = el('b');
+  const timeEl = el('time');
   const sub = el('small');
-  const btn = el('button', { class: 'side-dev' }, el('span', { class: 'sa' }, img, ring.svg, dot), el('span', { class: 'st' }, nameEl, sub));
+  const badge = el('span', { class: 'unread hidden' });
+  const btn = el('button', { class: 'side-dev' },
+    el('span', { class: 'sa' }, img, ring.svg, dot),
+    el('span', { class: 'st' },
+      el('span', { class: 'st-top' }, nameEl, timeEl),
+      el('span', { class: 'st-bot' }, sub, badge)));
   btn.addEventListener('click', () => openDevice(name));
   btn.addEventListener('contextmenu', (e) => deviceMenu(e, name));
   addDropTarget(btn, name);
@@ -428,16 +786,26 @@ function makeSideDev(d0) {
     el: btn,
     update(d) {
       const act = deviceActivity(d.name);
-      if (img.dataset.idx !== String(d.avatarIndex)) { img.dataset.idx = String(d.avatarIndex); img.src = avatarSrc(d.avatarIndex); }
+      if (img.dataset.idx !== String(devKey(d))) { img.dataset.idx = String(devKey(d)); img.src = avatarSrc(devKey(d)); }
       nameEl.textContent = d.name;
       btn.title = d.online ? `${d.name}${d.host ? ` · ${d.host}` : ''}\nDrop files here to send` : `${d.name} is offline`;
       btn.classList.toggle('off', !d.online);
       btn.classList.toggle('sel', page === 'device' && currentDevice === d.name);
       dot.className = d.online ? 'on' : '';
-      ring.set(act.busy ? Math.max(0.02, act.progress) : 0);
+      const o0 = outcome.get(d.name);
+      ring.run(!!act.busy, act.progress, !o0 || o0.ok);
+      btn.classList.toggle('sending', !!act.busy);
+      const last = lastItemOf(d.name);
+      timeEl.textContent = last ? fmtShortTime(last.ts) : '';
       const st = personStatus(d, act, false);
-      sub.textContent = st.text === 'Nearby' ? (d.clipboardState === 'on' ? 'Clipboard synced' : 'Available') : st.text;
-      sub.className = st.cls || '';
+      // Something happening (pairing, sending, offline…) wins; otherwise the last message, like a chat app.
+      const quiet = st.text === 'Nearby' || (!d.online && !st.cls);
+      if (quiet && last) { sub.textContent = previewOf(last); sub.className = ''; }
+      else { sub.textContent = st.text === 'Nearby' ? (d.clipboardState === 'on' ? 'Clipboard synced' : 'Tap to start sharing') : st.text; sub.className = st.cls || ''; }
+      const n = unreadOf(d.name);
+      badge.textContent = n > 99 ? '99+' : String(n);
+      badge.classList.toggle('hidden', !n);
+      btn.classList.toggle('has-unread', !!n);
     },
   };
 }
@@ -471,7 +839,7 @@ function renderHome() {
   $('people').classList.toggle('hidden', !devs.length);
   $('nearbyCount').textContent = online ? `${online} online` : '';
   $('nearbyEmpty').classList.toggle('hidden', online > 0);
-  $('radarAvatar').src = avatarSrc(state.self.avatarIndex);
+  $('radarAvatar').src = avatarSrc(selfKey());
   $('nearbyEmptySub').textContent = state.network && state.network.mode === 'hotspot'
     ? 'Join the same mobile hotspot and open OnSpot on the other device.'
     : 'Open OnSpot on your phone and stay on the same Wi‑Fi.';
@@ -524,8 +892,8 @@ function makeCollection(c0) {
       title.textContent = name;
       const n = c.items.length;
       meta.textContent = `${plural(n, 'item')} • ${fmtDay(c.items[0].ts)}`;
-      devAv.src = avatarSrc(d ? d.avatarIndex : 1);
-      meAv.src = avatarSrc(state.self.avatarIndex);
+      devAv.src = avatarSrc(devKey(d));
+      meAv.src = avatarSrc(selfKey());
       const act = deviceActivity(name);
       const incoming = c.items.filter((t) => t.incoming && isActive(t));
       let pill = '';
@@ -538,16 +906,22 @@ function makeCollection(c0) {
 }
 $('firstSendBtn').onclick = () => openSendSheet();
 
-// ---- DEVICE page ------------------------------------------------------------------------------
+// ---- DEVICE page: a chat with one device ------------------------------------------------------------
 const devCache = new Map();
 let stackKey = '';
+let chatCount = 0;
+let chatStick = true; // keep the newest message in view
 const CLIP_SUB = {
-  off: 'Copy here, paste there',
-  pending: 'Waiting for approval…',
-  on: 'On for both devices',
-  moved: 'Paused — new address',
-  conflict: 'Paused — name used twice',
+  off: 'Clipboard sync',
+  pending: 'Waiting…',
+  on: 'Clipboard synced',
+  conflict: 'Sync paused',
 };
+
+function confirmUnpair(name) {
+  if (!window.confirm(`Unpair ${name}?\n\nYou won't be able to send files to each other until you pair again.`)) return;
+  api.unpair(name).then(() => { toast(`Unpaired ${name}`); render(); });
+}
 function polaroid(cls, t, d) {
   const pic = el('div', { class: 'pic' });
   let capTitle, capSub;
@@ -557,80 +931,274 @@ function polaroid(cls, t, d) {
     capSub = `${t.incoming ? 'Received' : 'Sent'} · ${fmtDay(t.ts)}`;
   } else {
     pic.classList.add('blank');
-    pic.append(el('img', { class: 'big-av', src: avatarSrc(d ? d.avatarIndex : 1), alt: '' }));
+    pic.append(el('img', { class: 'big-av', src: avatarSrc(devKey(d)), alt: '' }));
     capTitle = currentDevice;
     capSub = 'Nothing shared yet';
   }
   const cap = el('div', { class: 'cap' }, el('div', {}, el('b', { textContent: capTitle }), el('small', { textContent: capSub })));
   if (cls === 'front') {
-    cap.append(el('div', { class: 'av-pair' }, el('img', { src: avatarSrc(d ? d.avatarIndex : 1), alt: '' }), el('img', { src: avatarSrc(state.self.avatarIndex), alt: '' })));
+    cap.append(el('div', { class: 'av-pair' }, el('img', { src: avatarSrc(devKey(d)), alt: '' }), el('img', { src: avatarSrc(selfKey()), alt: '' })));
   }
   return el('div', { class: `polaroid ${cls}` }, pic, cap);
 }
+
+/**
+ * One message in the chat. Text is a bubble; a photo shows as the photo itself; other files are a
+ * quiet row (type icon, name, size, actions). Time and delivery status sit inside the bubble.
+ */
+const STATUS_GLYPH = { done: '\uE73E', wait: '\uE823', fail: '\uE783' };
+function makeBubble(t0) {
+  const isText = t0.kind === 'text';
+  const bubble = el('div', { class: 'bubble' });
+  const stamp = el('span', { class: 'stamp' });
+  const note = el('div', { class: 'msg-note hidden' });
+  const msg = el('div', { class: `msg ${t0.incoming ? 'in' : 'out'} ${isText ? 'is-text' : 'is-file'}${isFresh(t0) ? ' fresh' : ''}` }, bubble, note);
+  let cur = t0;
+  let img = null, ic = null, nameEl = null, sub = null, bar = null, acts = null;
+  if (isText) {
+    bubble.append(el('span', { class: 'text-body' }, linkify(t0.text || '')), stamp);
+  } else {
+    ic = fileIcon(t0.name, 'file');
+    nameEl = el('b', { textContent: t0.name, title: t0.name });
+    sub = el('small');
+    bar = makeBar();
+    acts = el('div', { class: 'acts' });
+    img = el('div', { class: 'shot hidden' });
+    bubble.append(img, el('div', { class: 'file-card' }, ic, el('span', { class: 'meta' }, nameEl, sub, bar.el), acts), stamp);
+  }
+  msg.addEventListener('contextmenu', (e) => transferMenu(e, cur));
+  bubble.addEventListener('dblclick', () => {
+    if (cur.kind === 'text') { api.copyText(cur.text); toast('Copied to clipboard'); } else if (cur.state === 'done' && cur.path) api.openTransfer(cur.id);
+  });
+  let thumbAsked = false, actKey = '', wasActive = isActive(t0);
+  return {
+    el: msg,
+    update(x) {
+      cur = x;
+      const failed = x.state === 'failed' || x.state === 'cancelled';
+      msg.classList.toggle('failed', failed);
+      msg.classList.toggle('sending', x.state === 'transferring');
+      if (wasActive && x.state === 'done') flash(msg, 'just-done', 1000);
+      wasActive = isActive(x);
+      const st = failed ? 'fail' : x.incoming ? null : x.state === 'done' ? 'done' : 'wait';
+      const tip = failed ? (x.state === 'cancelled' ? 'Cancelled' : (x.incoming ? 'Not received' : 'Not sent')) : st === 'done' ? 'Delivered' : st === 'wait' ? (x.state === 'transferring' ? 'Sending' : 'Waiting') : '';
+      stamp.replaceChildren(el('time', { textContent: fmtTime(x.ts) }), st ? el('i', { class: `fi st-${st}`, textContent: STATUS_GLYPH[st] }) : '');
+      stamp.title = [new Date(x.ts).toLocaleString(), tip].filter(Boolean).join(' · ');
+      note.classList.toggle('hidden', !failed);
+      if (failed) note.textContent = `${tip}${x.error ? `: ${x.error}` : ''}`;
+      if (isText) return;
+      if (isImage(x.name) && x.state === 'done' && !thumbAsked && (x.incoming || x.path)) {
+        thumbAsked = true;
+        thumbFor(x.id, () => api.thumbnail(x.id)).then((u) => {
+          if (!u) return;
+          const stick = chatStick;
+          img.replaceChildren(el('img', { src: u, alt: x.name, title: x.name, onload: () => { if (stick) scrollChatToEnd(); } }), el('div', { class: 'shot-acts' }, acts));
+          img.classList.remove('hidden');
+          msg.classList.add('has-shot');
+          img.onclick = (e) => { if (!e.target.closest('button')) api.openTransfer(x.id); };
+        });
+      }
+      const active = isActive(x);
+      if (x.state === 'queued') sub.textContent = `Waiting · ${fmtSize(x.size)}`;
+      else if (x.state === 'transferring') {
+        const sp = speedOf([x]);
+        sub.textContent = x.retrying && !x.bytes ? `Reconnecting (try ${x.retrying + 1})`
+          : [`${Math.round((x.progress || 0) * 100)}% of ${fmtSize(x.size)}`, sp ? `${fmtSize(sp)}/s` : '', sp ? fmtEta((x.size - x.bytes) / sp) : ''].filter(Boolean).join(' · ');
+      } else sub.textContent = `${fmtSize(x.size)} · ${extLabel(x.name)}`;
+      bar.set(x.state, x.progress);
+      const k = `${x.state}|${!!x.path}|${active}`;
+      if (k !== actKey) { actKey = k; acts.replaceChildren(...rowActions(x, true)); }
+    },
+  };
+}
+
+function scrollChatToEnd() {
+  const s = $('chatScroll');
+  s.scrollTop = s.scrollHeight;
+}
+$('chatScroll').addEventListener('scroll', () => {
+  const s = $('chatScroll');
+  chatStick = s.scrollHeight - s.scrollTop - s.clientHeight < 60;
+});
+
 function renderDevice() {
   const name = currentDevice;
   const d = deviceByName(name);
-  const items = state.transfers.filter((t) => t.device === name).sort((a, b) => b.ts - a.ts);
+  const items = state.transfers.filter((t) => t.device === name).sort((a, b) => a.ts - b.ts);
   if (!d && !items.length) { showPage('home'); return; }
-  const online = !!(d && d.online);
-  const k = items.slice(0, 3).map((t) => `${t.id}:${t.state}`).join('|') + `|${d ? d.avatarIndex : 0}|${state.self.avatarIndex}`;
+  markChatSeen(name);
+  const reachable = !!(d && d.online);
+  const online = reachable && !!d.paired; // sending needs pairing
+  const newest = items.slice(-3).reverse();
+  const k = newest.map((t) => `${t.id}:${t.state}`).join('|') + `|${devKey(d)}|${selfKey()}`;
   if (k !== stackKey) {
     stackKey = k;
-    $('devStack').replaceChildren(polaroid('back2', items[2], d), polaroid('back1', items[1], d), polaroid('front', items[0], d));
+    $('devStack').replaceChildren(polaroid('back2', newest[2], d), polaroid('back1', newest[1], d), polaroid('front', newest[0], d));
   }
+  const av = String(devKey(d));
+  if ($('chatAvatar').dataset.idx !== av) { $('chatAvatar').dataset.idx = av; $('chatAvatar').src = avatarSrc(av); }
+  $('chatDot').className = reachable ? 'on' : '';
   $('devName').textContent = name;
-  $('devMeta').textContent = `${plural(items.length, 'item')} • ${online ? 'Nearby now' : 'Offline'}`;
-  $('devSendBtn').disabled = !online;
-  $('devMoreBtn').disabled = !online;
-  $('devTextBtn').disabled = !online;
-  $('devClipBtn').disabled = !online;
+  $('devMeta').textContent = reachable ? `Nearby${d.host ? ` · ${d.host}` : ''}${d.paired ? ' · Paired 🔒' : ' · Not paired'}` : (d && d.lastActivity ? `Offline · seen ${fmtDay(d.lastActivity).toLowerCase()}` : 'Offline');
+  $('chatIntroTitle').textContent = name;
+  $('chatIntroSub').textContent = items.length
+    ? `${plural(items.length, 'item')} shared · everything is end‑to‑end encrypted`
+    : 'Say hi, or drop files anywhere on this window to send them.';
+  for (const b of ['devSendBtn', 'devFolderBtn', 'devClipBtn', 'devPlusBtn']) $(b).disabled = !online;
+  $('devTextInput').disabled = !online;
+  refreshSend();
+  $('devTextInput').placeholder = online ? `Message ${name}` : (reachable ? 'Pair first to send messages' : `${name} is offline`);
   const cs = (d && d.clipboardState) || 'off';
   $('clipSyncToggle').checked = cs !== 'off';
   $('clipSyncToggle').disabled = !online && cs === 'off';
   $('clipSyncSub').textContent = CLIP_SUB[cs] || CLIP_SUB.off;
 
   let text = '', btn = null;
-  if (d && d.online && d.conflict) text = `More than one device here is called “${d.name}”. Clipboard sync is paused until one is renamed.`;
-  else if (d && d.online && cs === 'moved') {
-    text = `${d.name} is at a new address (${d.host}). Clipboard sync is paused in case it’s a different device.`;
-    btn = { label: 'It’s my device', run: () => { api.clipboardTrust(d.name); toast('Clipboard sync resumed'); } };
-  } else if (!online) text = `${name} is offline. Open OnSpot on it to send things again.`;
+  if (!reachable) text = `${name} is offline. Open OnSpot on it to send things again.`;
+  else if (d.outdated) text = `${d.name} is using an older version of OnSpot without encryption. Update OnSpot on it to send things again.`;
+  else if (d.conflict) text = `More than one device here is called “${d.name}”. Rename one of them before pairing or sending.`;
+  else if (d.pairState === 'pending') {
+    text = `Pairing… Check that ${d.name} shows the code ${fmtCode(d.pairCode)}, then accept there.`;
+    btn = { label: 'Cancel', run: () => { api.cancelPair(d.name); render(); } };
+  } else if (!d.paired) {
+    text = `Pair with ${d.name} to send files securely. Both devices will show the same 6‑digit code.`;
+    btn = { label: 'Pair', run: () => startPair(d.name) };
+  }
   $('devBanner').classList.toggle('hidden', !text);
   $('devBannerText').textContent = text;
   $('devBannerBtn').classList.toggle('hidden', !btn);
   if (btn) { $('devBannerBtn').textContent = btn.label; $('devBannerBtn').onclick = btn.run; }
 
-  $('devListTitle').textContent = `Shared with ${name}`;
-  const recent = items.slice(0, 40);
-  reconcile($('devItems'), devCache, recent.map((t) => ({ key: t.id, data: t, make: (x) => makeRow(x, { noDevice: true }) })));
-  $('devEmpty').classList.toggle('hidden', recent.length > 0);
+  // Oldest at the top, newest at the bottom, with a date line whenever the day changes.
+  const shown = items.slice(-300);
+  const entries = [];
+  let day = '';
+  for (const t of shown) {
+    const dl = fmtDay(t.ts);
+    if (dl !== day) { day = dl; entries.push({ key: `day:${dl}`, data: dl, make: (x) => ({ el: el('div', { class: 'chat-day' }, el('span', { textContent: x })) }) }); }
+    entries.push({ key: t.id, data: t, make: makeBubble });
+  }
+  const stick = chatStick || (shown.length > chatCount && shown.length > 0 && !shown[shown.length - 1].incoming);
+  reconcile($('devItems'), devCache, entries);
+  // Messages from the same side within two minutes sit close together, like a chat app.
+  let prev = null;
+  for (const en of entries) {
+    const v = devCache.get(en.key);
+    if (!v || typeof en.data === 'string') { prev = null; continue; }
+    const t = en.data;
+    v.el.classList.toggle('cont', !!prev && prev.incoming === t.incoming && t.ts - prev.ts < 120000);
+    prev = t;
+  }
+  chatCount = shown.length;
+  if (stick) { scrollChatToEnd(); chatStick = true; }
 }
+
+$('chatBack').onclick = () => showPage('home');
+$('devMoreBtn').onclick = (e) => {
+  const name = currentDevice;
+  const d = deviceByName(name);
+  const paired = !!(d && d.paired);
+  nativeMenu(e, [
+    { id: 'folder', label: 'Send a folder…', enabled: !!(d && d.online && paired) },
+    { id: 'history', label: 'Show in Activity' },
+    { type: 'separator' },
+    paired ? { id: 'unpair', label: 'Unpair…' } : { id: 'pair', label: 'Pair…', enabled: !!(d && d.online && !d.outdated) },
+  ], {
+    folder: async () => sendPathsTo(name, await api.pickFolderToSend()),
+    history: () => { historyFilter = `dev:${name}`; showPage('activity'); },
+    unpair: () => confirmUnpair(name),
+    pair: () => startPair(name),
+  });
+};
 $('devSendBtn').onclick = async () => { const name = currentDevice; sendPathsTo(name, await api.pickFiles()); };
-$('devMoreBtn').onclick = async () => { const name = currentDevice; sendPathsTo(name, await api.pickFolderToSend()); };
+$('devFolderBtn').onclick = async () => { const name = currentDevice; sendPathsTo(name, await api.pickFolderToSend()); };
 $('devClipBtn').onclick = async () => {
   const r = await api.sendClipboardNow(currentDevice);
   toast(r.ok ? 'Clipboard sent' : r.error);
 };
-function closeDevText() { $('devTextBox').classList.add('hidden'); $('devTextInput').value = ''; }
-$('devTextBtn').onclick = () => {
-  const box = $('devTextBox');
-  if (!box.classList.contains('hidden')) { closeDevText(); return; }
-  box.classList.remove('hidden');
+function growComposer() {
+  const ta = $('devTextInput');
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight, 140)}px`;
+}
+function closeDevText() { $('devTextInput').value = ''; growComposer(); clearAttachments(); }
+$('devTextInput').addEventListener('input', () => { growComposer(); refreshSend(); });
+
+// Attachments: files and pictures waiting in the message field until you press Send.
+let attachments = []; // {path, name, isDir, thumb}
+function refreshSend() {
+  $('devTextSend').disabled = $('devTextInput').disabled || (!$('devTextInput').value.trim() && !attachments.length);
+}
+function clearAttachments() { attachments = []; renderAttachments(); }
+function renderAttachments() {
+  const tray = $('attachTray');
+  tray.textContent = '';
+  tray.classList.toggle('hidden', !attachments.length);
+  for (const a of attachments) {
+    const remove = el('button', { class: 'att-x', title: 'Remove', 'onclick': (e) => { e.stopPropagation(); attachments = attachments.filter((x) => x !== a); renderAttachments(); } }, icon('x', 9));
+    tray.append(a.thumb
+      ? el('div', { class: 'att pic', title: a.name }, el('img', { src: a.thumb, alt: '' }), remove)
+      : el('div', { class: 'att', title: a.name }, fileIcon(a.name, a.isDir ? 'folder' : 'file'), el('span', { class: 'att-name', textContent: a.name }), remove));
+  }
+  refreshSend();
+}
+async function attachPaths(paths) {
+  const list = await api.describePaths((paths || []).filter(Boolean)); // also allows their thumbnails
+  for (const it of list) {
+    if (attachments.some((a) => a.path === it.path)) continue;
+    const a = { path: it.path, name: it.name, isDir: it.isDir, thumb: null };
+    attachments.push(a);
+    if (!it.isDir && isImage(it.name)) api.pathThumbnail(it.path).then((u) => { if (u) { a.thumb = u; renderAttachments(); } });
+  }
+  renderAttachments();
   $('devTextInput').focus();
-};
-$('devTextCancel').onclick = closeDevText;
+}
+const clipHasFiles = (cd) => !!cd && [...(cd.items || [])].some((i) => i.kind === 'file');
+/** Pasted files (copied in File Explorer) or a pasted picture (a screenshot) become attachments. */
+async function pasteAttachments(cd) {
+  const files = [...(cd.files || [])];
+  const paths = files.map((f) => api.pathForFile(f)).filter(Boolean);
+  if (paths.length) { attachPaths(paths); return; }
+  const p = await api.pasteImage();
+  if (p) attachPaths([p]); else toast('There is nothing to attach on the clipboard');
+}
+$('devTextInput').addEventListener('paste', (e) => {
+  if (!clipHasFiles(e.clipboardData) || $('devTextInput').disabled) return;
+  e.preventDefault();
+  e.stopPropagation();
+  pasteAttachments(e.clipboardData);
+});
+$('devPlusBtn').onclick = (e) => nativeMenu(e, [
+  { id: 'files', label: 'Files…' },
+  { id: 'folder', label: 'A folder…' },
+  { type: 'separator' },
+  { id: 'clip', label: 'What you copied' },
+], {
+  files: async () => attachPaths(await api.pickFiles()),
+  folder: async () => attachPaths(await api.pickFolderToSend()),
+  clip: () => $('devClipBtn').click(),
+});
 $('devTextSend').onclick = async () => {
   const text = $('devTextInput').value.trim();
-  if (!text) return;
+  if (!text && !attachments.length) { $('devTextInput').focus(); return; }
   const name = currentDevice;
-  const r = await api.sendText(name, text);
-  if (r && r.ok === false) { toast(r.error || 'Could not send'); return; }
+  if (attachments.length) {
+    const paths = attachments.map((a) => a.path);
+    clearAttachments();
+    await sendPathsTo(name, paths);
+  }
+  if (text) {
+    const r = await api.sendText(name, text);
+    if (r && r.ok === false) { toast(r.error || 'Could not send'); return; }
+  }
   closeDevText();
+  chatStick = true;
   flashOutcome(name);
-  toast(`Sent to ${name}`);
+  $('devTextInput').focus();
 };
 $('devTextInput').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('devTextSend').click(); }
+  // Enter sends, Shift+Enter starts a new line, like most chat apps.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('devTextSend').click(); }
 });
 $('clipSyncToggle').addEventListener('change', async () => {
   const d = deviceByName(currentDevice);
@@ -647,6 +1215,7 @@ async function sendPathsTo(name, paths) {
   paths = (paths || []).filter(Boolean);
   const d = deviceByName(name);
   if (!d || !d.online) { toast(`${name} is offline`); return; }
+  if (!d.paired) { toast(d.outdated ? `${name} needs the latest version of OnSpot` : `Pair with ${name} first`); return; }
   if (!paths.length) return;
   const r = await api.sendFiles(name, paths);
   if (r && r.ok === false) toast(r.error || 'Could not send');
@@ -657,6 +1226,7 @@ async function sendTrayTo(name) {
   const d = deviceByName(name);
   if (!d) return;
   if (!d.online) { toast(`${name} is offline`); return; }
+  if (!d.paired) { toast(`Pair with ${name} first`); return; }
   if (!tray.length) { await sendPathsTo(name, await api.pickFiles()); return; }
   const items = tray;
   const paths = items.filter((t) => t.type !== 'text').map((t) => t.path);
@@ -785,7 +1355,7 @@ const incomingCache = new Map();
 const receivedCache = new Map();
 const recvChipCache = new Map();
 function renderReceived() {
-  $('beaconAvatar').src = avatarSrc(state.self.avatarIndex);
+  $('beaconAvatar').src = avatarSrc(selfKey());
   $('recvName').textContent = state.self.name || '';
   const n = state.network || {};
   $('recvSub').textContent = n.mode === 'hotspot'
@@ -793,10 +1363,6 @@ function renderReceived() {
     : (n.name ? `Others on ${n.name} can send files and messages here.` : 'Connect to a Wi‑Fi network so others can find you.');
   $('recvFolder').textContent = settings.receiveDir || '';
   $('recvFolderBtn').title = `${settings.receiveDir || ''}\nClick to change`;
-  const nearby = settings.receiveFrom !== 'anyone';
-  $('recvNearbyOnly').checked = nearby;
-  $('acceptLabel').textContent = nearby ? 'Only devices in your Nearby list' : 'Anyone on the network';
-  $('acceptState').textContent = nearby ? 'Nearby only' : 'Anyone';
 
   const incoming = state.transfers.filter((t) => t.incoming && isActive(t));
   $('incomingSection').classList.toggle('hidden', !incoming.length);
@@ -869,27 +1435,24 @@ $('recvFolderBtn').onclick = async () => {
   toast('Save folder changed');
   render();
 };
-$('recvNearbyOnly').addEventListener('change', async () => {
-  settings = await api.saveSettings({ receiveFrom: $('recvNearbyOnly').checked ? 'nearby' : 'anyone' });
-  toast($('recvNearbyOnly').checked ? 'Only Nearby devices can send to you' : 'Anyone on the network can send to you');
-  render();
-});
 $('openFolderBtn').onclick = () => api.openReceiveDir();
 
 // ---- rows (activity / receiving now / device page) -----------------------------------------
-function actionBtn(name, label, onclick) {
-  return el('button', { class: label ? '' : 'icon-only', title: label || name, onclick: (e) => { e.stopPropagation(); onclick(); } }, icon(name, 12), label || null);
+function actionBtn(name, label, onclick, tip) {
+  return el('button', { class: label ? '' : 'icon-only', title: tip || label || name, onclick: (e) => { e.stopPropagation(); onclick(); } }, icon(name, 12), label || null);
 }
 
-function rowActions(x) {
+/** compact: icon-only buttons with the label as a tooltip (chat bubbles). */
+function rowActions(x, compact = false) {
   const out = [];
-  if (isActive(x)) out.push(actionBtn('x', 'Cancel', () => api.cancelTransfer(x.id)));
-  else if (x.kind === 'text') out.push(actionBtn('copy', 'Copy', () => { api.copyText(x.text); toast('Copied to clipboard'); }));
+  const btn = (n, label, fn) => (compact ? actionBtn(n, '', fn, label) : actionBtn(n, label, fn));
+  if (isActive(x)) out.push(btn('x', 'Cancel', () => api.cancelTransfer(x.id)));
+  else if (x.kind === 'text') out.push(btn('copy', 'Copy', () => { api.copyText(x.text); toast('Copied to clipboard'); }));
   else if (x.state === 'done' && x.path) {
-    if (x.incoming) out.push(actionBtn('open', 'Open', () => api.openTransfer(x.id)));
-    out.push(actionBtn('folder', x.incoming ? '' : 'Show', () => api.showTransfer(x.id)));
+    if (x.incoming) out.push(btn('open', 'Open', () => api.openTransfer(x.id)));
+    out.push(compact ? actionBtn('folder', '', () => api.showTransfer(x.id), 'Show in folder') : actionBtn('folder', x.incoming ? '' : 'Show', () => api.showTransfer(x.id)));
   } else if ((x.state === 'failed' || x.state === 'cancelled') && !x.incoming && x.path) {
-    out.push(actionBtn('retry', 'Retry', () => api.retryTransfer(x.id)));
+    out.push(btn('retry', 'Try again', () => api.retryTransfer(x.id)));
   }
   return out;
 }
@@ -918,11 +1481,11 @@ function makeRow(t0, opts = {}) {
   const ic = fileIcon(t0.name, t0.kind);
   const title = t0.kind === 'text' ? el('b', { class: 'text-body' }, linkify(t0.text || '')) : el('b', { textContent: t0.name, title: t0.name });
   const sub = el('span', { class: 'sub' });
-  const barFill = el('i');
-  const bar = el('div', { class: 'bar' }, barFill);
+  const bar = makeBar();
   const acts = el('div', { class: 'acts' });
-  const row = el('div', { class: 'row' }, ic, el('span', { class: 'meta' }, title, sub, bar), acts);
+  const row = el('div', { class: `row ${t0.incoming ? 'in' : 'out'}${isFresh(t0) ? ' fresh' : ''}` }, ic, el('span', { class: 'meta' }, title, sub, bar.el), acts);
   let cur = t0;
+  let wasActive = isActive(t0);
   row.addEventListener('contextmenu', (e) => transferMenu(e, cur));
   row.addEventListener('dblclick', () => {
     if (cur.kind === 'text') { api.copyText(cur.text); toast('Copied to clipboard'); } else if (cur.state === 'done' && cur.path) api.openTransfer(cur.id);
@@ -953,10 +1516,10 @@ function makeRow(t0, opts = {}) {
       const parts = [dir];
       for (const b of bits.filter(Boolean)) parts.push(' · ', b);
       sub.replaceChildren(...parts);
-      const active = isActive(x);
-      bar.classList.toggle('hidden', !active);
-      bar.classList.toggle('queued', x.state === 'queued');
-      barFill.style.width = `${Math.round((x.progress || 0) * 100)}%`;
+      bar.set(x.state, x.progress);
+      row.classList.toggle('sending', x.state === 'transferring');
+      if (wasActive && x.state === 'done') flash(row, 'just-done', 1000);
+      wasActive = isActive(x);
       const k = `${x.state}|${!!x.path}`;
       if (k !== actKey) { actKey = k; acts.replaceChildren(...rowActions(x)); }
     },
@@ -968,12 +1531,12 @@ function makeBatch(data) {
   const ic = el('div', { class: 'file-ic ft-folder' }, icon('stack', 18));
   const title = el('b');
   const sub = el('span', { class: 'sub' });
-  const barFill = el('i');
-  const bar = el('div', { class: 'bar' }, barFill);
+  const bar = makeBar();
   const acts = el('div', { class: 'acts' });
   const chev = el('span', { class: 'chev' }, icon('chevron', 12));
   const body = el('div', { class: 'batch-body hidden' });
-  const head = el('div', { class: 'row' }, ic, el('span', { class: 'meta' }, title, sub, bar), acts, chev);
+  const head = el('div', { class: `row ${data.members[0].incoming ? 'in' : 'out'}` }, ic, el('span', { class: 'meta' }, title, sub, bar.el), acts, chev);
+  let wasRunning = false;
   const root = el('div', { class: 'batch' }, head, body);
   const cache = new Map();
   let members = data.members;
@@ -985,24 +1548,30 @@ function makeBatch(data) {
     update(d) {
       members = d.members;
       const first = members[0];
-      const total = members.length;
-      const done = members.filter((m) => m.state === 'done').length;
-      const failed = members.filter((m) => m.state === 'failed').length;
+      // The UI only holds a window of records; the engine's totals cover the whole batch.
+      const st = (state.batches || {})[first.batchId];
+      const live = members.filter((m) => m.state === 'transferring').reduce((s, m) => s + (m.bytes || 0), 0);
+      const total = st ? st.total : members.length;
+      const done = st ? st.done : members.filter((m) => m.state === 'done').length;
+      const failed = st ? st.failed : members.filter((m) => m.state === 'failed').length;
       const active = members.filter(isActive);
-      const bytes = members.reduce((s, m) => s + (m.size || 0), 0);
-      const doneBytes = members.reduce((s, m) => s + (m.state === 'done' ? (m.size || 0) : (m.bytes || 0)), 0);
+      const running = st ? st.queued + st.transferring : active.length;
+      const bytes = st ? st.bytes : members.reduce((s, m) => s + (m.size || 0), 0);
+      const doneBytes = st ? st.doneBytes + live : members.reduce((s, m) => s + (m.state === 'done' ? (m.size || 0) : (m.bytes || 0)), 0);
       const progress = bytes ? doneBytes / bytes : 0;
       title.textContent = `${total} files · ${fmtSize(bytes)}`;
       const dir = el('span', { class: `dir ${first.incoming ? 'in' : 'out'}` }, icon(first.incoming ? 'down' : 'up', 10), `${first.incoming ? 'From' : 'To'} ${first.device}`);
-      const status = active.length
+      const status = running
         ? `${done}/${total} done · ${Math.round(progress * 100)}%`
         : (failed ? el('span', { class: 'failed', textContent: `${done} sent, ${failed} failed` }) : `${fmtTime(first.ts)}`);
       sub.replaceChildren(dir, ' · ', status);
-      bar.classList.toggle('hidden', !active.length);
-      barFill.style.width = `${Math.round(progress * 100)}%`;
-      acts.replaceChildren(...(active.length
+      bar.set(running ? 'transferring' : (failed ? 'failed' : 'done'), progress);
+      head.classList.toggle('sending', !!running);
+      if (wasRunning && !running && !failed) flash(head, 'just-done', 1000);
+      wasRunning = !!running;
+      acts.replaceChildren(...(running
         ? [actionBtn('x', 'Cancel all', () => active.forEach((m) => api.cancelTransfer(m.id)))]
-        : (failed && !first.incoming ? [actionBtn('retry', 'Retry failed', () => members.filter((m) => m.state === 'failed').forEach((m) => api.retryTransfer(m.id)))] : [])));
+        : (failed && !first.incoming ? [actionBtn('retry', 'Retry failed', () => api.retryBatch(first.batchId))] : [])));
       sync();
     },
   };
@@ -1087,18 +1656,65 @@ $('clearHistoryBtn').onclick = async () => {
 // ---- dock --------------------------------------------------------------------------------
 const DOCK_C = 2 * Math.PI * 15;
 $('dockArc').style.strokeDasharray = String(DOCK_C);
+$('dockArc').style.strokeDashoffset = String(DOCK_C);
+let dockDone = false;
+const dockGlide = glide((f) => {
+  $('dockArc').style.strokeDashoffset = String(DOCK_C * (1 - Math.max(0, Math.min(1, f))));
+  if (!dockDone) $('dockPct').textContent = `${Math.round(f * 100)}%`;
+});
+const dockRun = { ids: new Set(), outs: 0, ins: 0, peers: [], timer: 0 };
+/** Nothing is moving any more: hold a "done" card for a moment, then slide the dock away. */
+function finishDock() {
+  const run = state.transfers.filter((t) => dockRun.ids.has(t.id));
+  const failed = run.filter((t) => t.state === 'failed').length;
+  const sent = run.filter((t) => t.state === 'done').length;
+  dockRun.ids.clear();
+  const dock = $('dock');
+  if (!sent && !failed) { dock.classList.add('hidden'); return; }
+  dockDone = true;
+  dock.classList.remove('leaving');
+  dock.classList.add('done');
+  dock.classList.toggle('bad', !!failed);
+  dockGlide.to(failed ? dockGlide.value : 1);
+  $('dockPct').replaceChildren(icon(failed ? 'x' : 'check', 14));
+  const who = dockRun.peers.length > 1 ? `${dockRun.peers.length} devices` : dockRun.peers[0] || '';
+  $('dockTitle').textContent = failed ? `${failed} of ${sent + failed} didn’t go through`
+    : dockRun.outs && dockRun.ins ? 'All transfers done'
+      : `${dockRun.outs ? 'Sent to' : 'Received from'} ${who}`;
+  $('dockSub').textContent = failed ? 'Open the chat to retry' : `${plural(sent, 'file')} · done`;
+  clearTimeout(dockRun.timer);
+  dockRun.timer = setTimeout(() => {
+    dock.classList.add('leaving');
+    dockRun.timer = setTimeout(() => { dock.classList.add('hidden'); dock.classList.remove('leaving', 'done', 'bad'); dockDone = false; dockGlide.to(0, true); }, 320);
+  }, failed ? 4000 : 2200);
+}
 function renderDock() {
   const active = state.transfers.filter((t) => isActive(t) && t.kind === 'file');
-  $('dock').classList.toggle('hidden', !active.length);
-  if (!active.length) return;
-  const total = active.reduce((s, t) => s + (t.size || 0), 0);
-  const done = active.reduce((s, t) => s + (t.bytes || 0), 0);
+  const a = state.activity;
+  const moving = active.length || (a && a.files - a.finished > 0);
+  if (!moving) {
+    if (dockRun.ids.size && !dockDone) finishDock();
+    else if (!dockDone) $('dock').classList.add('hidden');
+    return;
+  }
+  if (dockDone || $('dock').classList.contains('hidden')) {
+    clearTimeout(dockRun.timer);
+    dockDone = false;
+    $('dock').classList.remove('hidden', 'leaving', 'done', 'bad');
+    if (!dockRun.ids.size) dockGlide.to(0, true);
+  }
+  for (const t of active) dockRun.ids.add(t.id);
+  // Engine totals cover big batches the UI only sees part of; live bytes come from progress events.
+  const live = active.filter((t) => t.state === 'transferring').reduce((s, t) => s + (t.bytes || 0), 0);
+  const total = a ? a.totalBytes : active.reduce((s, t) => s + (t.size || 0), 0);
+  const done = a ? Math.min(total, a.doneBytes + live) : active.reduce((s, t) => s + (t.bytes || 0), 0);
   const f = total ? done / total : 0;
-  $('dockArc').style.strokeDashoffset = String(DOCK_C * (1 - f));
-  $('dockPct').textContent = `${Math.round(f * 100)}%`;
-  const ins = active.filter((t) => t.incoming), outs = active.filter((t) => !t.incoming);
-  const peers = [...new Set(active.map((t) => t.device))];
-  const n = active.length;
+  dockGlide.to(Math.max(0.02, f));
+  const ins = a ? { length: a.ins } : active.filter((t) => t.incoming);
+  const outs = a ? { length: a.outs } : active.filter((t) => !t.incoming);
+  const peers = a ? a.peers : [...new Set(active.map((t) => t.device))];
+  const n = a ? a.files - a.finished : active.length;
+  dockRun.outs = outs.length; dockRun.ins = ins.length; dockRun.peers = peers;
   let title;
   if (ins.length && outs.length) title = `${n} transfers in progress`;
   else title = `${outs.length ? 'Sending' : 'Receiving'} ${plural(n, 'file')} ${outs.length ? 'to' : 'from'} ${peers.length > 1 ? `${peers.length} devices` : peers[0]}`;
@@ -1114,14 +1730,25 @@ $('dock').onclick = () => {
   else showPage('activity');
 };
 
-// ---- clipboard requests ----------------------------------------------------------------------
+// ---- pairing + clipboard requests -------------------------------------------------------------
 let lastRequestsKey = '';
 function renderRequests() {
-  const key = state.pendingRequests.map((n) => `${n}:${avatarOf(n)}`).join(',');
+  const pairs = state.pairRequests || [];
+  const key = state.pendingRequests.map((n) => `${n}:${avatarOf(n)}`).join(',') + '|' + pairs.map((p) => p.fp).join(',');
   if (key === lastRequestsKey) return;
   lastRequestsKey = key;
   const box = $('requests');
   box.replaceChildren();
+  for (const p of pairs) {
+    box.append(el('div', { class: 'req' },
+      el('img', { src: avatarSrc(avatarOf(p.name)), alt: '' }),
+      el('div', {},
+        el('p', {}, el('b', { textContent: p.name }), ' wants to pair with this PC. Only accept if it shows this code:'),
+        el('div', { class: 'pair-code', textContent: fmtCode(p.code) }),
+        el('div', { class: 'btns' },
+          el('button', { class: 'btn sm', textContent: 'Decline', onclick: () => api.pairRespond(p.fp, false) }),
+          el('button', { class: 'btn sm primary', textContent: 'Pair', onclick: () => { api.pairRespond(p.fp, true); toast(`Paired with ${p.name}`); } })))));
+  }
   for (const name of state.pendingRequests) {
     box.append(el('div', { class: 'req' },
       el('img', { src: avatarSrc(avatarOf(name)), alt: '' }),
@@ -1153,6 +1780,7 @@ function applyProgress(p) {
     progressFrame = requestAnimationFrame(() => {
       progressFrame = 0;
       renderDock();
+      if (arrival && !arrival.textId) drawArrival(arrival);
       for (const name of pendingDevices) {
         const d = deviceByName(name);
         for (const cache of [peopleCache, sheetPeopleCache, sideCache]) { const v = cache.get(name); if (v && d) v.update(d); }
@@ -1216,20 +1844,34 @@ window.addEventListener('keydown', (e) => {
     if (!$('modal').classList.contains('hidden')) { if (settings.onboarded) $('modal').classList.add('hidden'); }
     else if (!$('textEditor').classList.contains('hidden')) closeTextEditor();
     else if (sheetOpen()) closeSendSheet();
-    else if (!$('devTextBox').classList.contains('hidden')) closeDevText();
     else if (page === 'activity' && historySearch) clearSearch();
-    else if (page === 'device') showPage('home');
+    else if (page === 'device' && !$('devTextInput').value) showPage('home');
   }
   if (e.key === 'F5') { e.preventDefault(); $('refreshBtn').click(); }
   if (mod && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); showPage(['home', 'received', 'activity'][Number(e.key) - 1]); }
-  if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); $('addFilesBtn').click(); }
+  if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); (page === 'device' && !$('devSendBtn').disabled ? $('devSendBtn') : $('addFilesBtn')).click(); }
   if (mod && e.key === ',') { e.preventDefault(); openSettings(false); }
   if (mod && e.key.toLowerCase() === 'f') { e.preventDefault(); $('globalSearch').focus(); $('globalSearch').select(); }
 });
 document.addEventListener('paste', (e) => {
   if (e.target.closest('input, textarea') || !$('modal').classList.contains('hidden')) return;
+  if (page === 'device' && !$('devTextInput').disabled && clipHasFiles(e.clipboardData)) {
+    e.preventDefault();
+    pasteAttachments(e.clipboardData); // a screenshot or copied files: attach them to the message
+    return;
+  }
   const text = e.clipboardData && e.clipboardData.getData('text');
-  if (text && text.trim()) { addText(text, 'Pasted text'); toast('Text added'); }
+  if (!text || !text.trim()) return;
+  if (page === 'device' && !$('devTextInput').disabled) {
+    // In a chat, pasted text goes into the message box instead of the send dialog.
+    const ta = $('devTextInput');
+    ta.focus();
+    ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+    growComposer();
+    e.preventDefault();
+    return;
+  }
+  addText(text, 'Pasted text'); toast('Text added');
 });
 
 // ---- settings / onboarding ------------------------------------------------------------------
@@ -1240,28 +1882,47 @@ function openSettings(first) {
   $('setName').value = settings.deviceName;
   $('setDir').value = settings.receiveDir;
   $('setStart').checked = !!settings.startWithWindows;
-  $('setNearbyOnly').checked = settings.receiveFrom !== 'anyone';
   pickedDir = null;
   editAvatar = settings.avatarIndex;
-  $('previewAvatar').src = avatarSrc(editAvatar);
+  editPhoto = state.self.photo || null;
+  if (editPhoto) wantPhoto(editPhoto);
   setMode(settings.connectionMode || 'wifi');
   loadNetworks(settings.networkInterface || 'auto');
-  const grid = $('avatarGrid');
-  grid.replaceChildren();
-  for (let i = 1; i <= 11; i++) {
-    grid.append(el('img', {
-      src: avatarSrc(i), alt: '', class: i === editAvatar ? 'sel' : '',
-      onclick: () => {
-        editAvatar = i;
-        $('previewAvatar').src = avatarSrc(i);
-        [...grid.children].forEach((c, j) => c.classList.toggle('sel', j + 1 === i));
-      },
-    }));
-  }
+  renderAvatarGrid();
   applyTheme();
   $('modal').classList.remove('hidden');
   $('setName').focus();
 }
+/** Presets plus "your photo": the photo tile (if any) comes first, then a tile to pick a new one. */
+function renderAvatarGrid() {
+  const grid = $('avatarGrid');
+  const photoUrl = editPhoto && photoCache.get(editPhoto);
+  $('previewAvatar').src = photoUrl || avatarSrc(editAvatar);
+  const tiles = [];
+  if (photoUrl) {
+    tiles.push(el('button', { type: 'button', class: 'av-tile photo sel', title: 'Your photo (click to remove)', onclick: () => { editPhoto = null; renderAvatarGrid(); } },
+      el('img', { src: photoUrl, alt: 'Your photo' }), el('span', { class: 'av-x' }, icon('x', 10))));
+  }
+  tiles.push(el('button', { type: 'button', class: 'av-tile add', title: 'Use your own photo', onclick: pickPhoto }, icon('add', 18), el('small', { textContent: 'Photo' })));
+  for (let i = 1; i <= 11; i++) {
+    tiles.push(el('img', {
+      src: avatarSrc(i), alt: '', class: !photoUrl && i === editAvatar ? 'sel' : '',
+      onclick: () => { editAvatar = i; editPhoto = null; renderAvatarGrid(); },
+    }));
+  }
+  grid.replaceChildren(...tiles);
+}
+async function pickPhoto() {
+  const r = await api.pickPhoto();
+  if (!r) return;
+  if (r.error) { toast(r.error); return; }
+  photoCache.set(r.id, r.url);
+  editPhoto = r.id;
+  renderAvatarGrid();
+}
+// Clicking the big preview also picks a photo.
+$('previewAvatar').addEventListener('click', pickPhoto);
+$('previewAvatar').title = 'Choose a photo';
 function setMode(m) {
   editMode = m;
   document.querySelectorAll('.mode').forEach((b) => b.classList.toggle('sel', b.dataset.mode === m));
@@ -1282,10 +1943,9 @@ $('modal').addEventListener('mousedown', (e) => { if (e.target === $('modal') &&
 $('dirBtn').onclick = async () => { const d = await api.pickDir(); if (d) { pickedDir = d; $('setDir').value = d; } };
 $('saveBtn').onclick = async () => {
   const patch = {
-    deviceName: $('setName').value, avatarIndex: editAvatar,
+    deviceName: $('setName').value, avatarIndex: editAvatar, customAvatar: editPhoto,
     startWithWindows: $('setStart').checked, onboarded: true,
     connectionMode: editMode, networkInterface: $('setNet').value,
-    receiveFrom: $('setNearbyOnly').checked ? 'nearby' : 'anyone',
   };
   if (pickedDir) patch.receiveDir = pickedDir;
   settings = await api.saveSettings(patch);
@@ -1294,13 +1954,110 @@ $('saveBtn').onclick = async () => {
   render();
 };
 
+// ---- CLIPBOARD ---------------------------------------------------------------------------
+const clipCache = new Map();
+const clipDevCache = new Map();
+function fmtAgo(ts) {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  return fmtShortTime(ts);
+}
+function clipLive() {
+  const c = state.clipboard || {};
+  return !c.paused && (c.synced || []).some((d) => d.online);
+}
+function renderClipNav() {
+  const c = state.clipboard || {};
+  const dot = $('clipNavDot');
+  dot.classList.toggle('hidden', !(c.synced || []).length);
+  dot.classList.toggle('live', clipLive());
+  dot.classList.toggle('paused', !!c.paused);
+}
+function makeClipRow(c0) {
+  let c = c0;
+  const ic = el('div', { class: 'file-ic' });
+  const title = el('b');
+  const sub = el('span', { class: 'sub' });
+  const acts = el('div', { class: 'acts' });
+  const root = el('div', { class: 'row clip-row' }, ic, el('span', { class: 'meta' }, title, sub), acts);
+  const update = (x) => {
+    c = x;
+    const kindIcon = { text: 'text', image: 'share', file: 'stack', sensitive: 'x' }[c.kind] || 'clip';
+    ic.replaceChildren(icon(kindIcon, 18));
+    root.classList.toggle('skipped', c.kind === 'sensitive');
+    title.textContent = c.kind === 'text' ? (c.text || '').replace(/\s+/g, ' ').trim() || '(empty)'
+      : c.kind === 'sensitive' ? 'Password or secret, not synced' : (c.name || 'Clip');
+    title.title = c.kind === 'text' ? c.text : '';
+    const dir = c.dir === 'in'
+      ? el('span', { class: 'dir in' }, icon('down', 10), ` From ${c.device}`)
+      : c.dir === 'out' ? el('span', { class: 'dir out' }, icon('up', 10), ` To ${c.device || 'synced devices'}`)
+        : el('span', { class: 'dir' }, 'Skipped');
+    sub.replaceChildren(dir, ` · ${fmtAgo(c.ts)}${c.kind === 'text' && c.chars ? ` · ${c.chars.toLocaleString()} chars` : ''}`);
+    acts.replaceChildren(...(c.kind === 'text'
+      ? [actionBtn('copy', 'Copy again', async () => { if (await api.clipboardRecopy(c.id)) toast('Copied: syncing to your devices'); })]
+      : []));
+  };
+  update(c0);
+  return { el: root, update };
+}
+function makeClipDevice(d0) {
+  const root = el('button', { class: 'chip' });
+  const update = (d) => {
+    root.replaceChildren(el('img', { src: avatarSrc(avatarOf(d.name)), alt: '' }), d.name, el('i', { class: `dot ${d.online ? 'on' : ''}` }));
+    root.title = d.online ? 'Synced and nearby' : 'Synced, offline right now';
+    root.onclick = () => openDevice(d.name);
+  };
+  update(d0);
+  return { el: root, update };
+}
+function renderClipboard() {
+  const c = state.clipboard || { synced: [], history: [], stats: {} };
+  const synced = c.synced || [];
+  const online = synced.filter((d) => d.online);
+  const live = clipLive();
+  $('clipHero').classList.toggle('live', live);
+  $('clipHero').classList.toggle('paused', !!c.paused);
+  $('clipPill').classList.toggle('off', !live);
+  $('clipPillTxt').textContent = c.paused ? 'Paused' : live ? 'Live' : synced.length ? 'Waiting for devices' : 'Off';
+  $('clipHeroTitle').textContent = live ? `Synced with ${online.map((d) => d.name).join(', ')}` : 'Universal clipboard';
+  $('clipHeroSub').textContent = c.paused ? 'Copies stay on this PC until you resume.'
+    : !synced.length ? 'Turn on clipboard sync in a device’s chat (top right) to start.'
+      : live ? 'Copy anything: it appears on your other devices in a blink. Pass-through works too: phone → PC → tablet.'
+        : 'Your synced devices are offline. Sync resumes on its own when they are back.';
+  const st = c.stats || {};
+  $('clipStats').replaceChildren(
+    el('div', {}, el('b', { textContent: String((c.history || []).filter((h) => h.dir !== 'skip').length) }), el('small', { textContent: 'clips' })),
+    el('div', {}, el('b', { textContent: st.lastMs != null ? `${st.lastMs} ms` : '–' }), el('small', { textContent: 'last delivery' })),
+    el('div', {}, el('b', { textContent: st.lastAt ? fmtAgo(st.lastAt) : '–' }), el('small', { textContent: 'last sync' })));
+  $('clipPauseToggle').checked = !!c.paused;
+  $('clipImagesToggle').checked = !!c.images;
+  $('clipSensitiveToggle').checked = c.skipSensitive !== false;
+  $('clipSyncedHint').textContent = synced.length ? `${online.length} of ${synced.length} nearby` : 'None yet';
+  reconcile($('clipDevices'), clipDevCache, synced.map((d) => ({ key: d.name, data: d, make: makeClipDevice })));
+  const items = (c.history || []).slice().reverse();
+  reconcile($('clipList'), clipCache, items.map((h) => ({ key: h.id, data: h, make: makeClipRow })));
+  $('clipEmpty').classList.toggle('hidden', items.length > 0);
+  $('clipClearBtn').disabled = !items.length;
+}
+$('clipPauseToggle').addEventListener('change', (e) => { api.clipboardOptions({ clipboardPaused: e.target.checked }); toast(e.target.checked ? 'Clipboard sync paused' : 'Clipboard sync resumed'); });
+$('clipImagesToggle').addEventListener('change', (e) => api.clipboardOptions({ clipboardImages: e.target.checked }));
+$('clipSensitiveToggle').addEventListener('change', (e) => api.clipboardOptions({ clipboardSkipSensitive: e.target.checked }));
+$('clipClearBtn').onclick = () => api.clipboardClear();
+// "2s ago" labels stay fresh while the page is open.
+setInterval(() => { if (page === 'clipboard') renderClipboard(); }, 5000);
+
 api.onState((s) => { state = s; render(); });
 api.onProgress(applyProgress);
+if (api.onOpenDevice) api.onOpenDevice((name) => openDevice(name));
 (async () => {
   const init = await api.init();
   state = init.state;
   settings = init.settings;
   document.documentElement.classList.toggle('mica', !!init.mica);
+  // Windows can turn Mica off later (energy saver, transparency off): then draw our own background.
+  if (api.onBackdrop) api.onBackdrop((mica) => document.documentElement.classList.toggle('mica', !!mica));
   accentHex = init.accent || null;
   applyAccent();
   $('versionTxt').textContent = `OnSpot ${init.version}`;

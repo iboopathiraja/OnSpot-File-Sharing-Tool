@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.foundation.layout.Box
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,8 +35,14 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     val splash = installSplashScreen()
     // Fade the system splash out quickly; the Compose intro takes over from there.
-    splash.setOnExitAnimationListener { provider ->
-      provider.view.animate().alpha(0f).setDuration(180L).withEndAction { provider.remove() }.start()
+    // Android 12+ only: on Android 11 and older the splash library inflates its own copy of the
+    // splash for this, reading ?attr/splashScreenIconSize from the app theme, which no longer has
+    // it once installSplashScreen() has switched themes, and the app crashed on start (OPPO A9 2020).
+    // There the splash simply goes away when the first frame is drawn.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      splash.setOnExitAnimationListener { provider ->
+        provider.view.animate().alpha(0f).setDuration(180L).withEndAction { provider.remove() }.start()
+      }
     }
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()

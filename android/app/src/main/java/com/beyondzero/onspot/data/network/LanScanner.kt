@@ -24,13 +24,21 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * "Wi-Fi mode" discovery. Finds every OnSpot device on the connected Wi-Fi, even when the
  * router blocks mDNS. Shares a tiny UDP protocol with the laptop app:
- *   {"app":"onspot","v":1,"t":"probe"|"announce"|"bye","id","name","avatar","port"}
+ *   {"app":"onspot","v":2,"t":"probe"|"announce"|"bye","id","name","avatar","port","fp"}
+ * ("fp" = TLS certificate fingerprint; absent from v1, the old unencrypted version.)
  * We probe every host of the subnet; receivers answer with a unicast "announce".
  */
 class LanScanner(private val context: Context) {
-    data class Peer(val id: String, val name: String, val host: String, val port: Int, val avatarIndex: Int)
+    /**
+     * [photoCapable]: its app announces "ah" and can receive profile photos.
+     * [avatarHash]: the id of its photo, null when it uses a preset picture.
+     */
+    data class Peer(
+        val id: String, val name: String, val host: String, val port: Int, val avatarIndex: Int, val fingerprint: String? = null,
+        val avatarHash: String? = null, val photoCapable: Boolean = false
+    )
 
-    private class Self(val name: String, val avatarIndex: Int, val tcpPort: Int)
+    private class Self(val name: String, val avatarIndex: Int, val tcpPort: Int, val fp: String?, val ah: String)
 
     private val instanceId = UUID.randomUUID().toString()
     private val peers = ConcurrentHashMap<String, Pair<Peer, Long>>()
@@ -47,11 +55,13 @@ class LanScanner(private val context: Context) {
         name: String,
         avatarIndex: Int,
         tcpPort: Int,
+        fingerprint: String?,
+        avatarHash: String?,
         onPeer: (Peer) -> Unit,
         onGone: (Peer) -> Unit
     ) {
         stop()
-        self = Self(name, avatarIndex, tcpPort)
+        self = Self(name, avatarIndex, tcpPort, fingerprint, avatarHash ?: "")
 
         val s = try {
             DatagramSocket(null).apply {
@@ -148,8 +158,10 @@ class LanScanner(private val context: Context) {
 
     private fun packetBytes(type: String, me: Self): ByteArray =
         JSONObject()
-            .put("app", "onspot").put("v", 1).put("t", type).put("id", instanceId)
+            .put("app", "onspot").put("v", 2).put("t", type).put("id", instanceId)
             .put("name", me.name).put("avatar", me.avatarIndex).put("port", me.tcpPort)
+            .apply { me.fp?.let { put("fp", it) } }
+            .put("ah", me.ah) // profile photo id, "" = preset picture
             .toString().toByteArray(Charsets.UTF_8)
 
     private fun handle(
@@ -174,7 +186,13 @@ class LanScanner(private val context: Context) {
         val name = m.optString("name").removePrefix("OnSpot_").take(60)
         if (port !in 1..65535 || name.isEmpty()) return
 
-        val peer = Peer(id, name, from.hostAddress ?: return, port, m.optInt("avatar", 1))
+        val fp = m.optString("fp").lowercase().takeIf { com.beyondzero.onspot.data.security.Identity.isFingerprint(it) }
+        val ah = m.optString("ah").lowercase()
+        val peer = Peer(
+            id, name, from.hostAddress ?: return, port, m.optInt("avatar", 1), fp,
+            avatarHash = ah.takeIf { com.beyondzero.onspot.data.profile.ProfilePhotos.isId(it) },
+            photoCapable = m.has("ah")
+        )
         peers[id] = peer to System.currentTimeMillis()
         onPeer(peer)
 

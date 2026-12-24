@@ -8,4 +8,6 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="splash_bg">#FFEEF0F4</color>
+    <!-- Brand blue from the logo: tints the notification icon chip and its accents. -->
+    <color name="notification_accent">#FF1D5BFF</color>
 </resources>

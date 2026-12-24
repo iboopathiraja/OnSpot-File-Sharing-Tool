@@ -17,19 +17,23 @@ android {
     applicationId = "com.beyondzero.onspot"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "2.1.1"
+    versionCode = 11
+    versionName = "3.0.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  // Release signing comes from the environment, so no secrets live in the repository.
+  // Without STORE_PASSWORD the release APK is built unsigned (see scripts/build-release.ps1).
+  val storePass = System.getenv("STORE_PASSWORD")?.takeIf { it.isNotEmpty() }
   signingConfigs {
-    create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+    if (storePass != null) {
+      create("release") {
+        storeFile = file(System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks")
+        storePassword = storePass
+        keyAlias = System.getenv("KEY_ALIAS") ?: "upload"
+        keyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotEmpty() } ?: storePass
+      }
     }
   }
 
@@ -38,7 +42,7 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.getByName("release")
+      signingConfig = signingConfigs.findByName("release")
     }
     debug { }
   }

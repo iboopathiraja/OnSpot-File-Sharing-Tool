@@ -19,6 +19,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
+import com.beyondzero.onspot.data.profile.ProfilePhotos
 import kotlin.math.absoluteValue
 
 @Composable
@@ -26,9 +27,12 @@ fun Avatar(
     name: String,
     avatarIndex: Int,
     size: Dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Profile photo id (ProfilePhotos); shown instead of the preset picture when we have it. */
+    photo: String? = null
 ) {
     val context = LocalContext.current
+    val photoBitmap = remember(photo) { ProfilePhotos.bitmap(photo) }
     val resId = remember(avatarIndex) {
         context.resources.getIdentifier(
             "avatar_$avatarIndex",
@@ -42,7 +46,14 @@ fun Avatar(
         color = Color.DarkGray,
         modifier = modifier.size(size)
     ) {
-        if (resId != 0) {
+        if (photoBitmap != null) {
+            Image(
+                bitmap = photoBitmap,
+                contentDescription = name,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+        } else if (resId != 0) {
             Image(
                 painter = painterResource(id = resId),
                 contentDescription = name,

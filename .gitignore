@@ -22,3 +22,9 @@ android/.env
 *.iml
 *.jks
 *.keystore
+desktop/build/brand/out/
+
+# Signing material (never commit)
+android/keystore.properties
+*.p12
+android/dist/

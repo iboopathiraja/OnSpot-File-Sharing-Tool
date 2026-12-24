@@ -12,6 +12,10 @@ import kotlinx.coroutines.flow.update
 import java.net.InetAddress
 
 class DiscoveryManager(private val context: Context) {
+    companion object {
+        /** Announced in discovery ("v"); devices without it are the old, unencrypted version. */
+        const val PROTOCOL_VERSION = 2
+    }
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val serviceType = "_onspot._tcp."
     private val settingsManager = com.beyondzero.onspot.data.settings.SettingsManager(context)
@@ -25,11 +29,18 @@ class DiscoveryManager(private val context: Context) {
         val name: String,
         val host: InetAddress,
         val port: Int,
-        val avatarIndex: Int = 1
+        val avatarIndex: Int = 1,
+        /** Certificate fingerprint it announced (`fp`); null = old unencrypted version. */
+        val fingerprint: String? = null,
+        /** Id of its profile photo (`ah`); null = preset picture. */
+        val avatarHash: String? = null,
+        /** Its app announces `ah`, so it can receive our profile photo. */
+        val photoCapable: Boolean = false
     )
 
     private val lanScanner = LanScanner(context)
     private var tcpPort = -1
+    private var fingerprint: String? = null
     private var active = false
 
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -68,11 +79,17 @@ class DiscoveryManager(private val context: Context) {
                         serviceInfo.attributes["avatarIndex"]?.decodeToString()?.toIntOrNull() ?: 1
                     } else 1
 
+                    val fp = serviceInfo.attributes["fp"]?.decodeToString()?.lowercase()
+                        ?.takeIf { com.beyondzero.onspot.data.security.Identity.isFingerprint(it) }
+                    val ah = serviceInfo.attributes["ah"]
                     val device = DiscoveredDevice(
                         name = serviceInfo.serviceName,
                         host = serviceInfo.host,
                         port = serviceInfo.port,
-                        avatarIndex = avatarIdx
+                        avatarIndex = avatarIdx,
+                        fingerprint = fp,
+                        avatarHash = ah?.decodeToString()?.lowercase()?.takeIf { com.beyondzero.onspot.data.profile.ProfilePhotos.isId(it) },
+                        photoCapable = serviceInfo.attributes.containsKey("ah")
                     )
                     _discoveredDevices.update { list ->
                         val existing = list.find { it.name == device.name }
@@ -111,6 +128,8 @@ class DiscoveryManager(private val context: Context) {
             name = settingsManager.deviceName,
             avatarIndex = settingsManager.avatarIndex,
             tcpPort = tcpPort,
+            fingerprint = fingerprint,
+            avatarHash = settingsManager.customAvatar,
             onPeer = { peer -> onLanPeer(peer) },
             onGone = { peer -> onLanPeerGone(peer) }
         )
@@ -120,7 +139,7 @@ class DiscoveryManager(private val context: Context) {
         val name = "OnSpot_${peer.name}"
         if (name == serviceName) return
         val host = try { InetAddress.getByName(peer.host) } catch (e: Exception) { return }
-        val device = DiscoveredDevice(name, host, peer.port, peer.avatarIndex)
+        val device = DiscoveredDevice(name, host, peer.port, peer.avatarIndex, peer.fingerprint, peer.avatarHash, peer.photoCapable)
         _discoveredDevices.update { list ->
             if (list.contains(device)) list
             else list.filterNot { it.name == name } + device
@@ -151,8 +170,9 @@ class DiscoveryManager(private val context: Context) {
         }
     }
 
-    fun registerService(port: Int) {
+    fun registerService(port: Int, fp: String) {
         tcpPort = port
+        fingerprint = fp
         if (registrationListener != null) {
             startLanIfNeeded()
             return // Prevent multiple registrations
@@ -164,6 +184,10 @@ class DiscoveryManager(private val context: Context) {
             setPort(port)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 setAttribute("avatarIndex", settingsManager.avatarIndex.toString())
+                setAttribute("v", PROTOCOL_VERSION.toString())
+                setAttribute("fp", fp)
+                // Profile photo id ("" = preset picture). The laptop app reads it; older apps ignore it.
+                setAttribute("ah", settingsManager.customAvatar ?: "")
             }
         }
 

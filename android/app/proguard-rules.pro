@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# OnSpot Desk agent: started by the PC with app_process, never referenced by the app itself.
+-keep class com.beyondzero.onspot.desk.** { *; }
