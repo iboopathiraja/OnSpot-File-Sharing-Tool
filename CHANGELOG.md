@@ -3,7 +3,7 @@
 All notable changes are listed here. Android and Windows are versioned separately; each release
 names the versions it ships.
 
-## 2026-12-24 · Android 3.0.1 · Windows 2.4.0
+## 2026-12-24 · Android 3.1.0 · Windows 2.4.0
 
 Breaking: introduces **protocol v2**. Both apps must be updated; older versions are shown as
 *needs update* and cannot connect.

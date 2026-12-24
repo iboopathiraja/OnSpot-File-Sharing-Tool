@@ -4,7 +4,7 @@
 
 | Component | Version | Supported |
 |-----------|---------|-----------|
-| Android   | 3.0.x   | ✅        |
+| Android   | 3.1.x   | ✅        |
 | Windows   | 2.4.x   | ✅        |
 | Either    | protocol v1 (Android ≤ 2.x, Windows ≤ 2.1) | ❌ unencrypted, no longer accepted |
 

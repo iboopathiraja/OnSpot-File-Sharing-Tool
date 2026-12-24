@@ -36,7 +36,7 @@ Use the imperative mood and a short summary line (≤ 72 characters), for exampl
 
 Please include:
 
-- app versions and devices (for example *Android 3.0.1 on a Pixel 8, Windows 2.4.0*)
+- app versions and devices (for example *Android 3.1.0 on a Pixel 8, Windows 2.4.0*)
 - the network: home Wi-Fi, hotspot, office network, VPN on or off
 - what you expected and what happened
 - for Android crashes, the `FATAL EXCEPTION` block from Logcat; for Windows, the steps to reproduce
