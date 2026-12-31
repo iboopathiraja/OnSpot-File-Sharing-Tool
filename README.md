@@ -8,7 +8,7 @@ No cloud, no account, no size limit. Plus a full desktop for your phone, right o
 [![Release](https://img.shields.io/github/v/release/iboopathiraja/OnSpot-File-Sharing-Tool?color=1d5bff&label=release)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/releases/latest)
 [![Desktop CI](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/desktop.yml/badge.svg)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/desktop.yml)
 [![Android CI](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/android.yml/badge.svg)](https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool/actions/workflows/android.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2563eb.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-2563eb.svg)](LICENSE)
 <br>
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3ddc84?logo=android&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?logo=windows&logoColor=white)
@@ -150,4 +150,5 @@ open an issue before large changes, especially anything that touches the wire pr
 
 ## License
 
-[MIT](LICENSE) © BoopathiRaja Kannan
+Copyright © 2026 BoopathiRaja Kannan. Licensed under the [GNU General Public License v3.0](LICENSE).
+Releases up to Android 3.1.0 and Windows 2.4.0 were published under the MIT License.

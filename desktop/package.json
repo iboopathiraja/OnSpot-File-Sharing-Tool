@@ -4,7 +4,7 @@
   "version": "2.4.0",
   "description": "OnSpot for Windows: share files, text and clipboard with your Android phone, and use the phone as a desktop on your PC.",
   "author": "BoopathiRaja Kannan",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "homepage": "https://github.com/iboopathiraja/OnSpot-File-Sharing-Tool",
   "repository": {
     "type": "git",
@@ -33,7 +33,8 @@
     "files": [
       "src/**/*",
       "build/icon.png",
-      "package.json"
+      "package.json",
+      "LICENSE"
     ],
     "win": {
       "target": [

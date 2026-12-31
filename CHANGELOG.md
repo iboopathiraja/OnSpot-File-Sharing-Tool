@@ -3,6 +3,12 @@
 All notable changes are listed here. Android and Windows are versioned separately; each release
 names the versions it ships.
 
+## Unreleased
+
+### Changed
+- OnSpot is now licensed under the GNU GPL v3.0. Earlier releases remain available under the MIT
+  License.
+
 ## 2026-12-24 · Android 3.1.0 · Windows 2.4.0
 
 Breaking: introduces **protocol v2**. Both apps must be updated; older versions are shown as
