@@ -32,6 +32,11 @@ CI runs both test suites on every push and pull request.
 Use the imperative mood and a short summary line (≤ 72 characters), for example
 `Pin receiver fingerprint before writing the header`. Add a body when the reason isn’t obvious.
 
+## License
+
+OnSpot is licensed under the [GNU GPL v3.0](LICENSE). By contributing, you agree that your
+contribution is licensed under the same terms.
+
 ## Reporting bugs
 
 Please include:
