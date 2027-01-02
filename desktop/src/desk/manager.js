@@ -433,10 +433,9 @@ async function startDisplay(w, { width, height, dpr, hevc }) {
   w.handle = d.handle;
   w.display = d.display;
   w.dpi = dpi;
-  const media = await session.openMedia(d.handle);
-  w.media = media;
-  media.on('format', (f) => sendTo(w, 'desk:format', f));
-  media.on('video', (v) => sendTo(w, 'desk:video', v));
+  w.stream = { codec, bitrate: BITRATE[o.quality] || BITRATE.balanced, fps: [30, 60, 90, 120].includes(o.fps) ? o.fps : 60 };
+  w.size = { w: d.w, h: d.h };
+  await attachMedia(w, session, d.handle);
   if (w.kind === 'app') {
     const start = () => session.request('app.start', { handle: d.handle, pkg: w.pkg, ...(w.activity ? { activity: w.activity } : {}) });
     const p = w.moveTask != null ? session.request('task.move', { task: w.moveTask, handle: d.handle }).catch(start) : start();
@@ -448,6 +447,48 @@ async function startDisplay(w, { width, height, dpr, hevc }) {
   updateAudio(w.serial);
   notifyHub();
   return { ...d, home, info: session.info, agentSource: session.agentSource, direct: !!session.direct };
+}
+
+/** Send a display's picture to its window. */
+async function attachMedia(w, session, handle) {
+  const media = await session.openMedia(handle);
+  w.media = media;
+  media.on('format', (f) => { if (w.media === media) sendTo(w, 'desk:format', f); });
+  media.on('video', (v) => { if (w.media === media) sendTo(w, 'desk:video', v); });
+}
+
+const isSamsung = (info) => /samsung/i.test((info && info.manufacturer) || '');
+
+/**
+ * Samsung's desktop launcher (One UI "DeX" mode) never redraws on a display that changes size: after
+ * a resize only the wallpaper is left. So on Samsung a desktop window that changes size gets a fresh
+ * display at the new size instead: open apps are moved onto it, the picture switches over (the last
+ * frame stays on screen meanwhile), then the old display is released. Sizes that arrive while this
+ * runs are folded into one more rebuild at the end.
+ */
+function rebuildDesktop(w, session, fit) {
+  w.pendingSize = fit;
+  if (w.rebuilding) return w.rebuilding;
+  w.rebuilding = (async () => {
+    while (w.pendingSize && !w.win.isDestroyed()) {
+      const t = w.pendingSize;
+      w.pendingSize = null;
+      if (w.size && Math.abs(t.w - w.size.w) < 16 && Math.abs(t.h - w.size.h) < 16) continue;
+      const old = { handle: w.handle, display: w.display, media: w.media };
+      const d = await session.request('display.create', { w: t.w, h: t.h, dpi: t.dpi, decorations: true, ...w.stream });
+      const tasks = await session.request('tasks.list').catch(() => []);
+      for (const task of tasks.filter((x) => x.display === old.display)) {
+        await session.request('task.move', { task: task.task, handle: d.handle }).catch(() => {});
+      }
+      if (old.media) old.media.close(); // the window keeps showing the last frame until the new one arrives
+      w.handle = d.handle;
+      w.display = d.display;
+      w.size = { w: d.w, h: d.h };
+      await attachMedia(w, session, d.handle);
+      session.request('display.release', { handle: old.handle }).catch(() => {});
+    }
+  })().catch((e) => sendTo(w, 'desk:toast', `Couldn’t resize the phone desktop: ${errText(e)}`)).finally(() => { w.rebuilding = null; });
+  return w.rebuilding;
 }
 
 function encodeInput(handle, m) {
@@ -659,6 +700,7 @@ function register(context) {
     const s = w && sessions.get(w.serial);
     if (!w || !w.handle || !size || !live(s) || w.kind === 'mirror') return null;
     const fit = desktopSize(w, s.session.info, size.width, size.height, w.dpi);
+    if (w.kind === 'desktop' && isSamsung(s.session.info)) return rebuildDesktop(w, s.session, fit);
     return s.session.request('display.resize', { handle: w.handle, w: fit.w, h: fit.h, dpi: fit.dpi });
   });
   ipcMain.handle('desk:fit-window', (e, aspect) => {
